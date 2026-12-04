@@ -1,0 +1,57 @@
+# --- QUESTO GITIGNORE È SPERIMENTALE, POTREBBE ESSERE MODFICATO MAN MANO ---
+# --- Roba appartenenete agli editor che usa ognuno / teoricamente andrebbe fatto un gitignore locale, da capire come e se farlo ---
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+
+# --- Secrets e configurazione locale ---
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+docker-compose.override.yml
+
+# --- Go (workstream 1) ---
+/gateway/bin/
+*.exe
+*.test
+*.out
+coverage.*
+
+# --- Python (workstream 2) ---
+__pycache__/
+*.pyc
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+
+# --- ML: pesi, dataset, risultati (workstream 3) ---
+detection/models/
+detection/training/runs/
+evaluation/data/raw/
+evaluation/results/
+*.onnx
+*.safetensors
+*.pt
+*.bin
+
+# --- Dati appartenendti ad audit e log e volumi (workstream 4) ---
+*.log
+/deploy/volumes/
+audit-data/
+
+# --- Documentazione in Latex ---
+*.aux
+*.log
+*.out
+*.toc
+*.bbl
+*.blg
+*.fdb_latexmk
+*.fls
