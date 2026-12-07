@@ -1,0 +1,52 @@
+APPUNTI FLOW 1
+
+FLUSSO A - SCOPERTA tools/list
+
+0. Prima di ogni richiesta. Il lato client si è già connesso al backend. L'SDK negozia la versione: prova server/discover e, se fallisce, passa al vecchio initialize. Da qui hai una ClientSession viva.
+
+1. L'host invia tools/list. La riceve il tuo mcp.Server. Contiene al massimo un cursore di paginazione.
+
+2. Il middleware intercetta. Il middleware di ricezione vede il nome del metodo e decide: se è tools/list prende in carico la richiesta, altrimenti la lascia passare.
+
+3. Il gateway interroga il backend. Qui il lato client emette una nuova richiesta. Il backend può paginare, quindi devi raccogliere tutte le pagine, non solo la prima. Se ne perdi una, quei tool restano fuori controllo.
+
+4. Traduzione per tool. Ogni Tool passa dal mapper e diventa un descrittore di dominio. Un tool malformato viene scartato e registrato, come deciso.
+
+5. Hash canonico. Calcoli l'impronta del descrittore, che deve essere deterministica: stessi campi, stessa impronta, a ogni esecuzione. La chiave dovrebbe includere anche l'identità del backend.
+
+6. Cache. Cerchi per impronta più versione del detector. Se trovi un verdetto, salti i passi 7 e 8.
+
+7. Detector e policy. Per i tool non in cache, classifichi e poi applichi la policy. Un errore o un timeout del detector significa non approvato.
+
+8. Filtro. Restano solo i tool con esito consenti. Gli altri non compaiono nella risposta.
+
+9. Registro dei tool approvati. È il punto più importante: l'elenco nome → impronta approvata va conservato. Il flusso B lo userà per negare qualsiasi tools/call su un tool che non vi compare.
+
+10. Risposta all'host. Rimappi in tipi SDK e costruisci il risultato. Per semplicità restituisci tutto in una sola pagina, senza cursore.
+
+I file di rilevanza fondamentale sono quelli appartenenti alla sezione domain e mediation
+
+1) domain: il vocabolario del sistema, descrive i concetti del problema, scritti in modo che non dipendano
+da requisiti tecnologici
+Al suo interno vivono Tool, Fingerprint, Verdict (esito del detector) e Decision che è l'esito della
+policy
+
+2) mediation: orchestra i passi dal 3 al 10 della lista di sopra, tuttavia non ha cognizione di come si
+parli ad un backend:
+
+a) Definizione di interfacce di Backend, Detector, PolicyEngine, Cache, AuditSink
+b) Dipende ESCLUSIVAMENTE da domain
+
+Questo rappresenta il grafico delle dipendenze
+cmd/gateway (wiring)
+    ├── adapter/*  ──▶ implementano le porte
+    │                      │
+    └── mediation  ◀───────┘   (definisce le porte)
+            │
+         domain
+
+
+
+mapper - Assume la funzione di traduttore in ogni fase del flow, all'interno del codice i metodi corrisponendenti
+a ciascuna fase funzionano in modo che siano il più anonimi possibile, non inseriscono logica di rete
+al loro interno vanno solo a ragionare sull'atto di verifica
