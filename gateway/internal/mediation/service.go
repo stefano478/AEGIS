@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog" // libreria per log facilmente leggibilie
+	"sync"
 	"time"
 
 	"github.com/stefano478/AEGIS/gateway/internal/domain"
@@ -28,6 +29,16 @@ type Deps struct {
 type Service struct {
 	Deps
 	detectTimeOut time.Duration
+	// Aggiungiamo una nuova proprietà all'interno di Service
+	maxConcurrency int //NOTE: Fondamentale poichè teoricamente la funzione evaluate deve intersecarsi con il classificatore ML e le policy
+	// Le chiamate devono essere effettuate in parallelo
+}
+
+// Introduciamo un nuovo tipo personalizzato, si tratta di ciò che teoricamente dovrebbe uscire dalla funzione di valutazione
+type evalResult struct {
+	tool     domain.Tool
+	fp       domain.Fingerprint
+	decision domain.Decision
 }
 
 // New rifiuta le dipendenze mancanti, in modo da fallire direttamente all'avvio, invece che in produzione
@@ -37,7 +48,7 @@ type Service struct {
 // inoltre inserire la tupla puntatore, errore, ci permette di capire al volo
 // che se l'errore è diverso da nil, allora anche il puntatore restituito
 // sarà nil
-func New(d Deps, detectTimeOut time.Duration) (*Service, error) {
+func New(d Deps, detectTimeOut time.Duration, maxConcurrency int) (*Service, error) {
 	//NOTE: La validazione diretta dei campi risulta più efficiente rispetto all'utilizzo di reflect
 	if d.Backend == nil || d.Detector == nil || d.Policy == nil || d.Cache == nil || d.Audit == nil || d.Registry == nil || d.Log == nil {
 		return nil, errors.New("mediation: Missing dependency")
@@ -45,7 +56,10 @@ func New(d Deps, detectTimeOut time.Duration) (*Service, error) {
 	if detectTimeOut <= 0 {
 		return nil, errors.New("mediation: Timeout must be positive")
 	}
-	return &Service{Deps: d, detectTimeOut: detectTimeOut}, nil
+	if maxConcurrency <= 0 {
+		return nil, errors.New("mediation: Max Concurrency must be greater than zero") //TODO: va bene passarlo così?
+	}
+	return &Service{Deps: d, detectTimeOut: detectTimeOut, maxConcurrency: maxConcurrency}, nil
 }
 
 // DiscoverTools implementa il flusso A (orchestrazione dei passi dal 3 al 10, vedi note per chiarimenti)
@@ -56,6 +70,50 @@ func (s *Service) DiscoverTools(ctx context.Context) ([]domain.Tool, error) {
 	if err != nil {
 		return nil, fmt.Errorf("discovery: %w", err) // niente lista parziale
 	}
+	// andiamo a configurare le strtegie di programmazione concorrente
+	// questa dichiarazione ci permette di istanziare un semaforo contatore di Dijkstra inizializzato in base al valore di maxConcurrency
+	// facciamo ciò per gestire le richieste conccorrenti ad una risorsa finita. Questa dichirazione è il modo idiomatico di go per
+	// definire un semaforo, noi creiamo un canale che trasporta valori di tipo struct vuota, idealmente non lo stiamo appesantendo,
+	// dato che uno struct vuoto occupa 0 byte, il discorso sta nella presenza stessa dello sruct e non nello spazio che esso occupa
+	sem := make(chan struct{}, s.maxConcurrency)
+	results := make([]evalResult, len(tools))
+
+	// In questa sezione viene esguito quello che viene chiamato modello Fork Join, in cui il flusso si dirama in K flussi concorrenti
+	// per poi ricongiungersi alla barriera wg.Wait()
+	var wg sync.WaitGroup
+loop: // questa qui è una label
+	for i, t := range tools {
+		// Se il contesto padre è già scaduto, inutile schedulare altri tool
+		if ctx.Err() != nil {
+			break loop
+		}
+
+		// Acquisizione slot del semaforo rispettando la cancellazione del context
+		// In questo caso abbiamo due funzioni canonich per la gestione del semaforo, ovvero fase di acquisizione e di rilascio
+		select {
+		// questa è un'acquisizione bloccante pura, il costrutto select ci permette di gestire due casistiche:
+		// se vogliamo, una sorta di costrutto switch per concorrenza
+		// ESEMPIO: la goroutine A ha occupato il canale, quando arriva la B e il suo contesto è ancora valido, questa rimane
+		// in attesa, sulla soglia del select, difatti la goroutine A sta ancora terminando il suo lavoro con la funzione
+		// evaluate, appena questo lavoro viene terminato, scatta la routine in defer, ovvero la funzione anonima che
+		// libera un posto sul canale, permettendo alla goroutine B di entrare e poter operare
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			break loop // i label permettono di semplificare le operazioni di movimento tra sezioni di codice (goto, break, continue)
+		}
+		//NOTE: Questa tecnica risulta un'abbreviazione, include al suo interno già il wg.Add e garantisce il Done anche in caso di interruzioni imprevise o return
+		wg.Go(func() {
+			defer func() { <-sem }() // rilascio dello slot
+			results[i] = s.evaluate(ctx, t)
+		})
+	}
+	wg.Wait()
+
+	// Se la richiesta dell'host è stata annullata a metà, non aggiornare il Registry con uno stato parziale
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("discovery canceled: %w", err)
+	}
+
 	//NOTE: Questa qui è una preallocazione con capacità nota, leggi bene quanto segue
 	// nel primo caso approved, abbiamo la creazione di una mappa, questa non ha un'indicazione specifica di capacità
 	// come accade nel caso dello slice. In questo caso un'indicazione spcifica con len(tools) è fattibile poichè il
@@ -71,8 +129,8 @@ func (s *Service) DiscoverTools(ctx context.Context) ([]domain.Tool, error) {
 	// In questa sezione il ciclo lavora sull'intera lista di tools che abbiamo a disposizione e utilizziamo la funzione
 	// evaluate per decidere se inserire il tool nella mappa approved o nello slice exposed
 	for _, t := range tools {
-		d := s.evaluate(ctx, t)
-		if !d.Exposable() {
+		r := s.evaluate(ctx, t)
+		if !r.decision.Exposable() { // ora d è di tipo evalResult, quindi accedo alla decision con r.decision
 			continue
 		}
 		approved[t.Name] = t.Fingerprint()
@@ -82,28 +140,58 @@ func (s *Service) DiscoverTools(ctx context.Context) ([]domain.Tool, error) {
 	return exposed, nil
 }
 
-// EVALUATE: ogni errore dei collaboratori diventa Deny
-func (s *Service) evaluate(ctx context.Context, t domain.Tool) domain.Decision {
-	key := CacheKey{Fingerprint: t.Fingerprint(), DetectorVersion: s.Detector.Version()}
-
-	v, hit := s.Cache.Get(ctx, key)
+// WARN: Riscrittura della funzione di evaluate - modifica del tipo di ritorno da domain.Decision e evalResult
+func (s *Service) evaluate(ctx context.Context, t domain.Tool) evalResult {
+	fp := t.Fingerprint()
+	// Inseriamo una closure deny, questa concentra tutti i percorsi di fallimento in un unico punto
+	//NOTE: Ricordiamo che una closure è una funzione anonima che sfrutta variabili con uno scope esterno a questa, tramite riferimento
+	deny := func(reason string, err error) evalResult {
+		s.Log.Warn("tool denied", "tool", t.Name, "reason", reason, "error", err)
+		//TODO: Da rivedere il record per la policy di audit con reason e versione del detector
+		return evalResult{tool: t, fp: fp, decision: domain.Deny}
+	}
+	key := CacheKey{Fingerprint: fp, DetectorVersion: s.Detector.Version()}
+	v, hit := s.Cache.Get(ctx, key) // in questo modo evitiamo il fenomento di shadowing di v
 	if !hit {
 		dctx, cancel := context.WithTimeout(ctx, s.detectTimeOut)
-		defer cancel()
-
 		var err error
 		v, err := s.Detector.Classify(dctx, t)
+		cancel()
 		if err != nil {
-			//TODO: log + audit da NON METTERE in cache
-			return domain.Deny
+			return deny("detector error", err)
 		}
 		s.Cache.Put(ctx, key, v)
 	}
 
 	d, err := s.Policy.Decide(ctx, t, v)
 	if err != nil {
-		return domain.Deny
+		return deny("Policy error", err)
 	}
-	//TODO: s.Audit.Record
-	return d
+	return evalResult{tool: t, fp: fp, decision: d}
 }
+
+// EVALUATE: ogni errore dei collaboratori diventa Deny
+// func (s *Service) evaluate(ctx context.Context, t domain.Tool) domain.Decision {
+// 	key := CacheKey{Fingerprint: t.Fingerprint(), DetectorVersion: s.Detector.Version()}
+//
+// 	v, hit := s.Cache.Get(ctx, key)
+// 	if !hit {
+// 		dctx, cancel := context.WithTimeout(ctx, s.detectTimeOut)
+// 		defer cancel()
+//
+// 		var err error
+// 		v, err := s.Detector.Classify(dctx, t)
+// 		if err != nil {
+// 			//TODO: log + audit da NON METTERE in cache
+// 			return domain.Deny
+// 		}
+// 		s.Cache.Put(ctx, key, v)
+// 	}
+//
+// 	d, err := s.Policy.Decide(ctx, t, v)
+// 	if err != nil {
+// 		return domain.Deny
+// 	}
+// 	//TODO: s.Audit.Record
+// 	return d
+// }
