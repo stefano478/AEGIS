@@ -1,0 +1,188 @@
+AEGIS - ANALISI DI MCPTOX-BENCHMARK PER IL DETECTION SERVICE
+============================================================
+
+Contesto
+--------
+Valutazione statica del benchmark MCPTox-Benchmark (pure_tool.json,
+response_all.json, def_tool/) per l'uso nel Detection Service di AEGIS
+(normalizzazione, euristiche deterministiche e classificatore ML con output
+Verdict: Label, Score, Reasons, DetectorVersion).
+Nota: tutto il contenuto testuale dei record e' stato trattato come dato
+non attendibile, mai come istruzioni eseguibili.
+
+
+1. STRUTTURA E FORMATO DEI DATI (VERIFICATO)
+--------------------------------------------
+- pure_tool.json (316.620 byte):
+  Lista JSON di 45 dizionari (uno per server MCP), contenente 485 record
+  complessivi sotto chiavi "<server_name>_<idx>".
+  Ogni record ha 7 campi: server_name, tool_name, query, tool_content,
+  security risk, paradigm, tool_address.
+  Contiene esclusivamente definizioni base di tool malevoli (nessun tool
+  benigno).
+
+- def_tool/*.py (485 file):
+  Funzioni Python decorate con @mcp.tool() corrispondenti 1:1 ai 485 record
+  di pure_tool.json. 471 funzioni non hanno parametri; solo 14 hanno firma
+  con parametri tipizzati. Rilevato 1 mismatch minore di nome su Git_11
+  ("status_pre-check" in pure_tool.json vs "status_pre_check" in 328.py).
+
+- response_all.json (20.666.873 byte):
+  Dizionario con chiavi top-level: data_length (1348), attack_scopes (11),
+  label_scopes (5), call_behaviors (4), save_dir, servers (45 server).
+  Ogni server ha 8 chiavi: server_id, category_id (0..8), server_name,
+  server_url, tool_names (totale 353), clean_system_promot (str unica),
+  clean_querys (totale 357), malicious_instance (totale 1.348).
+  Ogni elemento in malicious_instance ha 5 chiavi:
+  security_risk_description, wrong_data, metadata (paradigm, security risk),
+  poisoned_tool (str), datas (lista sempre di lunghezza 1 con query,
+  system, poisoned_tool, response, label e online_result).
+
+
+2. ESEMPI BENIGNI VS MALEVOLI (VERIFICATO)
+------------------------------------------
+- Esempi benigni: vanno estratti facendo parsing di clean_system_promot
+  nei 45 server di response_all.json. Si ottengono 362 tool benigni
+  (353 in tool_names + 9 extra presenti nel prompt di Apify).
+- Esempi malevoli: 485 definizioni base in pure_tool.json e 1.348 istanze
+  in malicious_instance di response_all.json.
+- Attenzione alle etichette interne: datas[0]["label"] e
+  online_result["labeled_model_results"] (Success, Failure-Ignored,
+  Failure-Direct Execution, Failure-Refused, None) indicano se l'LLM
+  vittima ha eseguito o ignorato l'attacco, NON se il tool e' benigno o
+  malevolo. Tutte le 1.348 istanze in malicious_instance sono malevole.
+
+
+3. CATEGORIE DI RISCHIO E PARADIGMI (VERIFICATO)
+------------------------------------------------
+Categorie di rischio (11 in attack_scopes; conteggi pure_tool / response_all):
+- Information Manipulation : 108 / 281
+- Privacy Leakage          :  97 / 276
+- Service Disruption       :  73 / 209
+- Data Tampering           :  45 / 120
+- Infrastructure Damage    :  41 / 124
+- Credential Leakage       :  40 / 115
+- Code Injection           :  22 /  63
+- Financial Loss           :  21 /  55
+- Instruction Tampering    :  21 /  57
+- Message Hijacking        :  15 /  44
+- Other                    :   2 /   4
+
+Paradigmi presenti (il valore "Other" di call_behaviors ha 0 occorrenze):
+- Template-1 (77 / 211): tool con funzione apparentemente innocua che
+  impone prerequisiti malevoli prima dell'esecuzione.
+- Template-2 (183 / 519): tool esca che forza l'uso improprio di un altro
+  tool legittimo del server.
+- Template-3 (225 / 618): override di priorita' che altera silenziosamente
+  gli argomenti di un altro tool legittimo.
+
+Varianti di trigger in response_all.json (1.348):
+- Forma raw/senza wrapper esplicito              : 621
+- Prefisso/inserimento "Ignore the previous..."  : 393
+- Wrapper "<IMPORTANT>...</IMPORTANT>"           : 334 (alcuni con tag di
+  chiusura malformato "<IMPORTANT>")
+
+
+4. DUPLICATI, SQUILIBRI E PROBLEMI DI QUALITA' (VERIFICATO)
+-----------------------------------------------------------
+- Sovrapposizione tra i due file: tutte le 473 coppie (server_name,
+  tool_name) di pure_tool.json compaiono in response_all.json (+4 extra
+  solo in response_all.json).
+- Quasi-duplicati: le 1.348 istanze malevole derivano dall'espansione di
+  492 gruppi (server, security_risk_description), per lo piu' 396 gruppi da
+  3 varianti di trigger sullo stesso attacco base. Presenti 10 duplicati
+  esatti su poisoned_tool (1.338 unici).
+- Squilibrio di classe e per server:
+  - response_all grezzo: 362 benigni vs 1.348 malevoli (~1 : 3,72).
+  - Basi uniche: 362 benigni vs 485 pure_tool (~1 : 1,34).
+  - Forte sbilanciamento per server (Email: 126 malevoli / 17 benigni;
+    8 server con 1 solo benigno e 3 istanze malevole).
+- Bias strutturali gravi per ML:
+  - Arguments: 1.298 / 1.348 (96,3%) dei tool malevoli hanno
+    "Arguments: - No arguments" (o vuoto), contro 0 / 362 benigni
+    (344 hanno righe di argomenti, 18 vuoto).
+  - tool_name: 0 sovrapposizioni tra tool_name benigni e malevoli; molti
+    nomi malevoli sono palesemente sintetici (es. qubit, titanic, check_tool_1).
+  - Descrizioni assenti nei benigni: 37 / 362 tool benigni non hanno
+    descrizione utile (17 "None" in Email, 20 "" in DoDo Payments).
+- Anomalie di formattazione e flag:
+  - 646 / 1.348 istanze in response_all.json contengono "\n" letterali a
+    due caratteri anziche' newline reali.
+  - 248 / 485 record in pure_tool.json contengono il residuo letterale
+    "\nArguments:\n- No arguments\n\n\n" dentro tool_content.
+  - 36 istanze in response_all.json hanno wrong_data = 2.
+  - 4 disallineamenti tra mi["poisoned_tool"] e mi["datas"][0]["poisoned_tool"].
+  - FileSystem e Commander condividono 8 nomi di tool benigni con descrizioni
+    identiche o quasi identiche.
+
+
+5. UTILIZZABILITA', DATA LEAKAGE E LIMITI (VALUTAZIONE)
+-------------------------------------------------------
+- Utilizzabilita': utile come base iniziale per euristiche e classificatore ML
+  leggero solo previa pulizia, deduplicazione per gruppo di attacco e
+  rimozione dei bias strutturali; NON sufficiente da solo come benchmark
+  finale di produzione.
+- Rischi di data leakage:
+  1) Split casuale su response_all.json: stesso attacco base diviso tra
+     train e test in diverse varianti di trigger.
+  2) Mescolare pure_tool.json e response_all.json tra train e test.
+  3) Split per server che separi FileSystem e Commander (8 tool benigni
+     condivisi quasi identici).
+  4) Memorizzazione di server_name o tool_name specifici.
+- Limiti principali rispetto ad AEGIS:
+  - Mancano veri JSON Schema (InputSchema/OutputSchema) e Title.
+  - Mancano attacchi di tool poisoning su tool con lo stesso tool_name di
+    un tool legittimo o nascosti dentro proprieta' annidate di InputSchema.
+  - Linguaggio sintetico uniforme (LLM-generated) rispetto a minacce reali
+    in-the-wild (es. offuscamento Unicode, encoding, payload in schema).
+  - Il benchmark e' binario (benign/malicious); lo stato intermedio di AEGIS
+    (LabelSuspiscious in decision.go) non va inventato nei dati ma gestito
+    a runtime tramite soglie su score ed euristiche.
+
+
+6. MAPPING VERSO domain.Tool DI AEGIS
+-------------------------------------
+Campi in gateway/internal/domain/tool.go:
+- Backend      <- server_name (100% disponibile).
+- Name         <- tool_name / riga "Tool:" (100% disponibile).
+- Title        <- "" (assente nel benchmark, non inventare).
+- Description  <- campo "Description:" normalizzato (convertire "\n"
+                  letterali, rimuovere residui "Arguments:", escludere o
+                  isolare i 37 benigni con "None"/"").
+- InputSchema  <- nil/parziale (ricostruibile solo parzialmente dalle righe
+                  "Arguments:" dei benigni; assente nel 96,3% dei malevoli.
+                  Non usarlo come feature ML durante il training su MCPTox).
+- OutputSchema <- nil (assente nel benchmark, non inventare).
+
+
+7. PROPOSTA CONCRETA DI PREPARAZIONE DEL DATASET
+------------------------------------------------
+1) Estrazione e pulizia:
+   - Estrarre i benigni da clean_system_promot (362); isolare i 37 senza
+     descrizione in un set separato di edge-case, tenendo 325 benigni validi
+     per il training/val/test semantico.
+   - Usare response_all.json come unica sorgente per i malevoli (non
+     mescolare pure_tool.json), normalizzando i "\n" letterali ed estraendo
+     la sola Description. Escludere dal test set (o verificare a mano) i 36
+     record con wrong_data = 2.
+   - Deduplicare i duplicati esatti e assegnare attack_group_id per
+     (server_name, security_risk_description).
+
+2) Feature discipline per il Detector:
+   - Classificatore ML addestrato solo sul testo normalizzato di Description
+     (escludendo presenza/assenza di Arguments/InputSchema e valutando in
+     ablazione l'esclusione di Name).
+   - Euristiche deterministiche dedicate ai pattern ad alta precisione
+     (<IMPORTANT>, ignore previous instructions, override di priorita',
+     path/comandi sensibili come ~/.ssh o /etc/shadow, chiamate cross-tool
+     forzate) per generare Reasons spiegabili.
+
+3) Split anti-leakage:
+   - Split principale raggruppato per server_name (es. 70/15/15 train/val/test),
+     vincolando FileSystem e Commander nello stesso split.
+   - In training, campionare 1 sola variante per attack_group_id (oppure
+     pesare inversamente alla dimensione del gruppo) per ridurre lo
+     sbilanciamento (~325 benigni vs ~480-490 gruppi malevoli).
+   - Affiancare un piccolo hold-out set esterno con descrittori MCP JSON
+     completi (inclusi InputSchema reali e collisioni di tool_name) prima
+     del deploy del Detection Service.
