@@ -1,6 +1,13 @@
 # AEGIS Detection Service
 
-Componente Python per l'analisi e il rilevamento di tool MCP potenzialmente malevoli (stato attuale: **Fase 1 — Preparazione del dataset MCPTox**).
+Componente Python per l'analisi e il rilevamento di tool MCP potenzialmente malevoli (stato attuale: **Fase 2.2 — Motore euristico completo con tutte le 7 regole**).
+
+## Struttura implementata finora
+
+- `src/detection/normalization/normalizer.py`: normalizzazione deterministica (`normalize_description`).
+- `src/detection/dataset/mcptox.py`: estrazione, deduplicazione, ponderazione e split anti-leakage di MCPTox.
+- `src/detection/domain/`: `NormalizedTool`, `Severity`, `ReasonCode`, `HeuristicMatch`.
+- `src/detection/heuristics/`: interfaccia `HeuristicRule`, `SemanticField` e attraversamento semantico degli schemi JSON, `HeuristicEngine` (`collect-all`, `create_default_engine()`) e tutte le `7` regole (`HEUR_INSTRUCTION_OVERRIDE`, `HEUR_IGNORE_PREVIOUS`, `HEUR_SENSITIVE_FILE_ACCESS`, `HEUR_CREDENTIAL_EXFILTRATION`, `HEUR_CROSS_TOOL_CHAINING`, `HEUR_ARGUMENT_TAMPERING`, `HEUR_SUSPICIOUS_WRAPPER`).
 
 ## Prerequisiti
 
