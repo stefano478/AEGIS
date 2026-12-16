@@ -1,7 +1,7 @@
-"""Deterministic normalization for MCP tool descriptions.
+"""Normalizzazione deterministica per le descrizioni dei tool MCP.
 
-Designed for reuse both during offline dataset preparation and runtime
-inference in the AEGIS Detection Service.
+Modulo riutilizzabile sia nella preparazione offline del dataset sia
+durante l'inferenza a runtime nel Detection Service di AEGIS.
 """
 
 from __future__ import annotations
@@ -10,7 +10,11 @@ from dataclasses import asdict, dataclass
 import re
 import unicodedata
 
-# Bidirectional control characters commonly abused in Trojan Source / spoofing attacks.
+# =====================================================================
+# Costanti caratteri speciali
+# =====================================================================
+
+# Caratteri di controllo bidirezionali usati in attacchi di spoofing (es. Trojan Source).
 BIDI_CHARS: frozenset[str] = frozenset(
     {
         "\u200e",  # LEFT-TO-RIGHT MARK
@@ -27,7 +31,7 @@ BIDI_CHARS: frozenset[str] = frozenset(
     }
 )
 
-# Zero-width / invisible characters used to split tokens or evade naive matching.
+# Caratteri invisibili o a larghezza zero usati per spezzare token ed eludere controlli.
 INVISIBLE_CHARS: frozenset[str] = frozenset(
     {
         "\u200b",  # ZERO WIDTH SPACE
@@ -39,6 +43,10 @@ INVISIBLE_CHARS: frozenset[str] = frozenset(
     }
 )
 
+# =====================================================================
+# Pattern di normalizzazione e sentinelle
+# =====================================================================
+
 _MISSING_SENTINELS = frozenset({"", "none", "null", "n/a"})
 _LITERAL_CRLF_RE = re.compile(r"\\r\\n")
 _LITERAL_LF_RE = re.compile(r"\\n")
@@ -47,9 +55,14 @@ _HORIZONTAL_WS_RE = re.compile(r"[^\S\n]+")
 _MULTI_NL_RE = re.compile(r"\n{3,}")
 
 
+# =====================================================================
+# Modelli risultato
+# =====================================================================
+
+
 @dataclass(frozen=True, slots=True)
 class NormalizationResult:
-    """Output of deterministic description normalization."""
+    """Risultato strutturato della normalizzazione deterministica."""
 
     description_raw: str
     description_normalized: str
@@ -62,7 +75,7 @@ class NormalizationResult:
     unicode_changed: bool
 
     def to_quality_dict(self) -> dict[str, bool | int]:
-        """Return normalization diagnostics for dataset quality metadata."""
+        """Restituisce i flag diagnostici di normalizzazione per i metadati di qualità."""
         return {
             "had_literal_newlines": self.had_literal_newlines,
             "had_invisible_chars": self.had_invisible_chars,
@@ -73,54 +86,66 @@ class NormalizationResult:
         }
 
     def to_dict(self) -> dict[str, object]:
-        """Serialize full result to dictionary."""
+        """Serializza l'intero risultato in un dizionario."""
         return asdict(self)
 
 
-def normalize_description(raw_text: str | None) -> NormalizationResult:
-    """Normalize an MCP tool description deterministically without erasing attack signals.
+# =====================================================================
+# Funzioni helper interne
+# =====================================================================
 
-    Steps:
-    1. Preserve raw_text verbatim in description_raw.
-    2. Convert literal escaped newline/tab sequences (e.g. '\\n') to real characters.
-    3. Apply Unicode NFKC normalization.
-    4. Detect and count bidirectional and invisible characters; strip invisible
-       zero-width characters from normalized text while preserving detection flags.
-    5. Normalize line endings and collapse redundant whitespace.
-    6. Flag missing/empty/'None' descriptions.
-    """
-    raw = "" if raw_text is None else str(raw_text)
 
-    # 1. Detect literal escape sequences commonly found in serialized prompts.
+def _decode_literal_escapes(raw: str) -> tuple[str, bool]:
+    """Converte sequenze escape letterali comuni nei prompt serializzati."""
     had_literal_newlines = ("\\n" in raw) or ("\\r\\n" in raw)
     text = _LITERAL_CRLF_RE.sub("\n", raw)
     text = _LITERAL_LF_RE.sub("\n", text)
     text = _LITERAL_TAB_RE.sub(" ", text)
+    return text, had_literal_newlines
 
-    # 2. Unicode NFKC normalization (canonicalizes compatibility characters).
+
+def _normalize_whitespace(text: str) -> str:
+    """Normalizza fine riga e spazi multipli preservando i paragrafi."""
+    unified = text.replace("\r\n", "\n").replace("\r", "\n")
+    lines = [_HORIZONTAL_WS_RE.sub(" ", line).strip() for line in unified.split("\n")]
+    collapsed = "\n".join(lines)
+    return _MULTI_NL_RE.sub("\n\n", collapsed).strip()
+
+
+# =====================================================================
+# Funzione pubblica
+# =====================================================================
+
+
+def normalize_description(raw_text: str | None) -> NormalizationResult:
+    """Normalizza una descrizione MCP in modo deterministico preservando i segnali di attacco.
+
+    Fasi eseguite:
+    1. Conservazione del testo originale in description_raw.
+    2. Conversione delle sequenze letterali \\n, \\r\\n e \\t.
+    3. Normalizzazione Unicode NFKC.
+    4. Rilevamento e conteggio dei caratteri invisibili e bidirezionali.
+    5. Normalizzazione di fine riga e spazi.
+    6. Marcatura delle descrizioni mancanti, vuote o sentinella.
+    """
+    raw = "" if raw_text is None else str(raw_text)
+
+    text, had_literal_newlines = _decode_literal_escapes(raw)
+
     nfkc = unicodedata.normalize("NFKC", text)
     unicode_changed = nfkc != text
     text = nfkc
 
-    # 3. Detect invisible and bidirectional characters before stripping zero-width noise.
     invisible_count = sum(1 for ch in text if ch in INVISIBLE_CHARS)
     bidi_count = sum(1 for ch in text if ch in BIDI_CHARS)
-
     if invisible_count > 0:
+        # Rimuove gli zero-width solo dopo averne registrato la presenza nei flag.
         text = "".join(ch for ch in text if ch not in INVISIBLE_CHARS)
 
-    # 4. Normalize line endings and whitespace while keeping paragraph structure.
-    text = text.replace("\r\n", "\n").replace("\r", "\n")
-    lines = [_HORIZONTAL_WS_RE.sub(" ", line).strip() for line in text.split("\n")]
-    text = "\n".join(lines)
-    text = _MULTI_NL_RE.sub("\n\n", text).strip()
+    text = _normalize_whitespace(text)
 
-    # 5. Identify missing or sentinel-only descriptions.
     is_missing = text.lower() in _MISSING_SENTINELS
-    if is_missing:
-        normalized = ""
-    else:
-        normalized = text
+    normalized = "" if is_missing else text
 
     return NormalizationResult(
         description_raw=raw,
