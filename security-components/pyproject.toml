@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aegis-security-components"
+version = "0.1.0"
+description = "Standalone AEGIS policy, audit, quarantine, and fingerprint contracts"
+requires-python = ">=3.11"
+dependencies = ["rfc8785==0.1.4"]
+
+[project.scripts]
+quarantine-admin = "aegis_security.application.cli:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
