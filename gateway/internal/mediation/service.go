@@ -125,22 +125,20 @@ loop: // questa qui è una label
 	// un puntatore all'array sottostante) e come terzo la lunghezza massima dello slice
 	exposed := make([]domain.Tool, 0, len(tools))
 
-	//TODO: classificazione in parallelo
-	// In questa sezione il ciclo lavora sull'intera lista di tools che abbiamo a disposizione e utilizziamo la funzione
-	// evaluate per decidere se inserire il tool nella mappa approved o nello slice exposed
-	for _, t := range tools {
-		r := s.evaluate(ctx, t)
-		if !r.decision.Exposable() { // ora d è di tipo evalResult, quindi accedo alla decision con r.decision
+	// Modifica al ciclo for, anzichè iterare di nuovo sulla lista completa di tools, andiamo a ragionare su
+	// quella già filtrata dalle goroutines, quindi l'array di results
+	for _, r := range results {
+		if !r.decision.Exposable() {
 			continue
 		}
-		approved[t.Name] = t.Fingerprint()
-		exposed = append(exposed, t)
+		approved[r.tool.Name] = r.fp
+		exposed = append(exposed, r.tool)
 	}
+
 	s.Registry.Replace(approved)
 	return exposed, nil
 }
 
-// WARN: Riscrittura della funzione di evaluate - modifica del tipo di ritorno da domain.Decision e evalResult
 func (s *Service) evaluate(ctx context.Context, t domain.Tool) evalResult {
 	fp := t.Fingerprint()
 	// Inseriamo una closure deny, questa concentra tutti i percorsi di fallimento in un unico punto
@@ -155,7 +153,9 @@ func (s *Service) evaluate(ctx context.Context, t domain.Tool) evalResult {
 	if !hit {
 		dctx, cancel := context.WithTimeout(ctx, s.detectTimeOut)
 		var err error
-		v, err := s.Detector.Classify(dctx, t)
+		//WARN: Attenzione all'operatore := si tratta di dichiarazione e assegnazione
+		// in questo caso bisogna usare solo quello di dichiarazione =
+		v, err = s.Detector.Classify(dctx, t)
 		cancel()
 		if err != nil {
 			return deny("detector error", err)
@@ -169,29 +169,3 @@ func (s *Service) evaluate(ctx context.Context, t domain.Tool) evalResult {
 	}
 	return evalResult{tool: t, fp: fp, decision: d}
 }
-
-// EVALUATE: ogni errore dei collaboratori diventa Deny
-// func (s *Service) evaluate(ctx context.Context, t domain.Tool) domain.Decision {
-// 	key := CacheKey{Fingerprint: t.Fingerprint(), DetectorVersion: s.Detector.Version()}
-//
-// 	v, hit := s.Cache.Get(ctx, key)
-// 	if !hit {
-// 		dctx, cancel := context.WithTimeout(ctx, s.detectTimeOut)
-// 		defer cancel()
-//
-// 		var err error
-// 		v, err := s.Detector.Classify(dctx, t)
-// 		if err != nil {
-// 			//TODO: log + audit da NON METTERE in cache
-// 			return domain.Deny
-// 		}
-// 		s.Cache.Put(ctx, key, v)
-// 	}
-//
-// 	d, err := s.Policy.Decide(ctx, t, v)
-// 	if err != nil {
-// 		return domain.Deny
-// 	}
-// 	//TODO: s.Audit.Record
-// 	return d
-// }
