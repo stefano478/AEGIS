@@ -94,7 +94,7 @@ class ContractTests(unittest.TestCase):
                 ApprovalContext(approved, status, approval_id)
 
     def test_verdict_rejects_invalid_scores(self):
-        for score in (float("nan"), float("inf"), -0.01, 1.01, True):
+        for score in (None, float("nan"), float("inf"), float("-inf"), -0.01, 1.01, True, "0.5"):
             with self.subTest(score=score), self.assertRaises(ValueError):
                 verdict(score=score)
 

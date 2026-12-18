@@ -137,6 +137,21 @@ class EvaluatorService:
             descriptor, fingerprint, verdict, context
         )
         if policy_result.decision is not Decision.QUARANTINE:
+            approval = None
+            if context.status is not ApprovalStatus.NONE:
+                try:
+                    approval = self._quarantine.get(context.approval_id)
+                    if (
+                        not isinstance(approval, QuarantineRequest)
+                        or approval.key != key
+                        or approval.status is not context.status
+                        or approval.approval_id != context.approval_id
+                    ):
+                        raise ValueError("approval context does not match the stored exact-key request")
+                except Exception as exc:
+                    return self._operational_deny(
+                        descriptor, fingerprint, verdict, "approval_context_error", exc
+                    )
             event = self._event(
                 descriptor,
                 fingerprint,
@@ -150,7 +165,7 @@ class EvaluatorService:
                 error_code=decision_error_code,
             )
             self._record_or_raise(event)
-            return EvaluationResult(fingerprint, verdict, policy_result, None, event.event_id)
+            return EvaluationResult(fingerprint, verdict, policy_result, approval, event.event_id)
 
         try:
             approval = self._quarantine.create_pending(key, _ACTOR_ID)

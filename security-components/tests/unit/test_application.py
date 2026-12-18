@@ -20,11 +20,13 @@ class Fingerprinter:
 
 class Repository:
     """Repository finto che controlla contesto, errori e richieste create."""
-    def __init__(self, context=None, fail=False):
+    def __init__(self, context=None, fail=False, approval_override=None):
         self.context = context or ApprovalContext(False, ApprovalStatus.NONE)
         self.fail = fail
         self.lookups = []
         self.created = []
+        self.approvals = {}
+        self.approval_override = approval_override
 
     def get_context(self, server_id, tool_id, fingerprint):
         self.lookups.append((server_id, tool_id, fingerprint))
@@ -34,7 +36,14 @@ class Repository:
 
     def create_pending(self, key, requested_by):
         self.created.append((key, requested_by))
-        return QuarantineRequest("approval-1", key, ApprovalStatus.PENDING, requested_by, datetime.now(timezone.utc))
+        request = QuarantineRequest("approval-1", key, ApprovalStatus.PENDING, requested_by, datetime.now(timezone.utc))
+        self.approvals[request.approval_id] = request
+        return request
+
+    def get(self, approval_id):
+        if self.approval_override is not None:
+            return self.approval_override
+        return self.approvals.get(approval_id)
 
 
 class Policy:
@@ -72,8 +81,8 @@ def verdict(label):
 
 class EvaluatorTests(unittest.TestCase):
     """Verifica fingerprint esatto, decisione PDP, richieste pending e audit fail-closed."""
-    def evaluator(self, decision, *, context=None, repo_fail=False, audit_fail=False):
-        repo = Repository(context, repo_fail)
+    def evaluator(self, decision, *, context=None, repo_fail=False, audit_fail=False, approval_override=None):
+        repo = Repository(context, repo_fail, approval_override)
         policy = Policy(PolicyResult(decision, "aegis.tool_access", "1"))
         audit = Audit(audit_fail)
         return EvaluatorService(Fingerprinter(), repo, policy, audit), repo, policy, audit
@@ -86,6 +95,63 @@ class EvaluatorTests(unittest.TestCase):
         self.assertEqual(policy.inputs[0].fingerprint, result.fingerprint)
         self.assertEqual(audit.events[0].decision, Decision.ALLOW)
         self.assertEqual(result.audit_event_id, audit.events[0].event_id)
+
+    def test_existing_pending_approval_is_returned_with_exact_key(self):
+        fp = Fingerprint("sha256:" + "a" * 64)
+        context = ApprovalContext(False, ApprovalStatus.PENDING, "approval-pending")
+        stored = QuarantineRequest("approval-pending", QuarantineKey("server", "tool", fp), ApprovalStatus.PENDING, "admin", datetime.now(timezone.utc))
+        evaluator, repo, _, _ = self.evaluator(Decision.ALLOW, context=context, approval_override=stored)
+        result = evaluator.evaluate(descriptor(), verdict(VerdictLabel.BENIGN))
+        self.assertEqual(result.approval.approval_id, "approval-pending")
+        self.assertIs(result.approval.status, ApprovalStatus.PENDING)
+        self.assertEqual(result.approval.key, QuarantineKey("server", "tool", fp))
+        self.assertIs(result.approval, repo.get("approval-pending"))
+
+    def test_existing_active_approval_is_returned_with_exact_key(self):
+        fp = Fingerprint("sha256:" + "a" * 64)
+        context = ApprovalContext(True, ApprovalStatus.ACTIVE, "approval-active")
+        stored = QuarantineRequest("approval-active", QuarantineKey("server", "tool", fp), ApprovalStatus.ACTIVE, "admin", datetime.now(timezone.utc))
+        evaluator, repo, _, _ = self.evaluator(Decision.ALLOW, context=context, approval_override=stored)
+        result = evaluator.evaluate(descriptor(), verdict(VerdictLabel.BENIGN))
+        self.assertEqual(result.approval.approval_id, "approval-active")
+        self.assertIs(result.approval.status, ApprovalStatus.ACTIVE)
+        self.assertEqual(result.approval.key, QuarantineKey("server", "tool", fp))
+        self.assertIs(result.approval, repo.get("approval-active"))
+
+    def test_existing_context_without_stored_approval_is_denied_and_audited(self):
+        context = ApprovalContext(False, ApprovalStatus.PENDING, "missing")
+        evaluator, _, _, audit = self.evaluator(Decision.ALLOW, context=context)
+        result = evaluator.evaluate(descriptor(), verdict(VerdictLabel.BENIGN))
+        self.assertIs(result.policy_result.decision, Decision.DENY)
+        self.assertEqual(audit.events[-1].decision, Decision.DENY)
+        self.assertEqual(audit.events[-1].error_code, "approval_context_error")
+
+    def test_mismatched_approval_key_is_denied_and_audited(self):
+        fp = Fingerprint("sha256:" + "a" * 64)
+        context = ApprovalContext(False, ApprovalStatus.PENDING, "wrong-key")
+        stored = QuarantineRequest("wrong-key", QuarantineKey("other", "tool", fp), ApprovalStatus.PENDING, "admin", datetime.now(timezone.utc))
+        evaluator, _, _, audit = self.evaluator(Decision.ALLOW, context=context, approval_override=stored)
+        result = evaluator.evaluate(descriptor(), verdict(VerdictLabel.BENIGN))
+        self.assertIs(result.policy_result.decision, Decision.DENY)
+        self.assertEqual(audit.events[-1].decision, Decision.DENY)
+
+    def test_mismatched_approval_id_is_denied_and_audited(self):
+        fp = Fingerprint("sha256:" + "a" * 64)
+        context = ApprovalContext(False, ApprovalStatus.PENDING, "requested-id")
+        stored = QuarantineRequest("different-id", QuarantineKey("server", "tool", fp), ApprovalStatus.PENDING, "admin", datetime.now(timezone.utc))
+        evaluator, _, _, audit = self.evaluator(Decision.ALLOW, context=context, approval_override=stored)
+        result = evaluator.evaluate(descriptor(), verdict(VerdictLabel.BENIGN))
+        self.assertIs(result.policy_result.decision, Decision.DENY)
+        self.assertEqual(audit.events[-1].decision, Decision.DENY)
+
+    def test_mismatched_approval_status_is_denied_and_audited(self):
+        fp = Fingerprint("sha256:" + "a" * 64)
+        context = ApprovalContext(False, ApprovalStatus.PENDING, "wrong-status")
+        stored = QuarantineRequest("wrong-status", QuarantineKey("server", "tool", fp), ApprovalStatus.ACTIVE, "admin", datetime.now(timezone.utc))
+        evaluator, _, _, audit = self.evaluator(Decision.ALLOW, context=context, approval_override=stored)
+        result = evaluator.evaluate(descriptor(), verdict(VerdictLabel.BENIGN))
+        self.assertIs(result.policy_result.decision, Decision.DENY)
+        self.assertEqual(audit.events[-1].decision, Decision.DENY)
 
     def test_quarantine_is_pending_and_requested_audit_precedes_return(self):
         # La richiesta persistente è idempotente e l'evento contiene il suo ID.
