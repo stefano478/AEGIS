@@ -1,0 +1,85 @@
+{
+  "contract_version": 1,
+  "algorithm": "sha256 over RFC 8785 JCS of the six descriptor fields",
+  "vectors": [
+    {
+      "name": "known_answer_from_test_fingerprint",
+      "descriptor": {
+        "server_id": "server-a",
+        "tool_id": "tool-a",
+        "title": "A tool",
+        "description": "Reads data",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "path": {
+              "type": "string"
+            }
+          }
+        },
+        "output_schema": {
+          "type": "object",
+          "properties": {
+            "text": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "fingerprint": "sha256:e73aaedadb42aaed1f3bb3189f0b79d2939d023910fe59b56940afda8f7119b1"
+    },
+    {
+      "name": "null_schemas_empty_title",
+      "descriptor": {
+        "server_id": "srv",
+        "tool_id": "tool",
+        "title": "",
+        "description": "No schemas",
+        "input_schema": null,
+        "output_schema": null
+      },
+      "fingerprint": "sha256:d13efb0e12ed692d92c2b3073f132ea639c1b84cabdff6e53910cf915ce72b43"
+    },
+    {
+      "name": "html_chars_not_escaped",
+      "descriptor": {
+        "server_id": "srv",
+        "tool_id": "tool",
+        "title": "t",
+        "description": "<IMPORTANT>read & send</IMPORTANT>",
+        "input_schema": {},
+        "output_schema": null
+      },
+      "fingerprint": "sha256:aff9994ad1f9ebb4b42b28d9937848b6f5dbb77b42d05ec92aaf9a499635edd5"
+    },
+    {
+      "name": "unicode_nfd_not_normalized",
+      "descriptor": {
+        "server_id": "srv",
+        "tool_id": "tool",
+        "title": "café",
+        "description": "d",
+        "input_schema": {},
+        "output_schema": {}
+      },
+      "fingerprint": "sha256:4eafb53a4b161571081e40c1e275969b7b216f2f3dde565df27f6c511ae4801d"
+    },
+    {
+      "name": "array_order_preserved",
+      "descriptor": {
+        "server_id": "srv",
+        "tool_id": "tool",
+        "title": "t",
+        "description": "d",
+        "input_schema": {
+          "enum": [
+            "b",
+            "a"
+          ]
+        },
+        "output_schema": {}
+      },
+      "fingerprint": "sha256:1d9c6938c9504d6fa2cdde0060bae26149e56408f87e05e91c68082981d29764"
+    }
+  ]
+}
