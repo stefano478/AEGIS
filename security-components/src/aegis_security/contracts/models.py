@@ -114,7 +114,7 @@ class Fingerprint:
 class Verdict:
     """Verdetto del rilevatore, distinto dalla decisione del PDP."""
     label: VerdictLabel
-    score: float | None
+    score: float
     reason_codes: tuple[str, ...]
     detector_version: str | None
 
@@ -122,13 +122,8 @@ class Verdict:
         """Valida i campi del modello e solleva ValueError in caso di incoerenza."""
         if not isinstance(self.label, VerdictLabel):
             raise ValueError("label must be a VerdictLabel")
-        if self.score is not None and (
-            isinstance(self.score, bool)
-            or not isinstance(self.score, (int, float))
-            or not math.isfinite(self.score)
-            or not 0.0 <= self.score <= 1.0
-        ):
-            raise ValueError("score must be finite and between 0 and 1, or None")
+        if isinstance(self.score, bool) or not isinstance(self.score, (int, float)) or not math.isfinite(self.score) or not 0.0 <= self.score <= 1.0:
+            raise ValueError("score must be a finite number between 0 and 1")
         if not isinstance(self.reason_codes, tuple) or any(
             not isinstance(code, str) or not code for code in self.reason_codes
         ):
