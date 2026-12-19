@@ -140,7 +140,12 @@ loop: // questa qui è una label
 }
 
 func (s *Service) evaluate(ctx context.Context, t domain.Tool) evalResult {
-	fp := t.Fingerprint()
+	// Ora t.Fingerprint() restituisce sia il fingerprint che un errore
+	fp, err := t.Fingerprint()
+	if err != nil {
+		s.Log.Warn("tool denied", "tool", t.Name, "reason", "fingerprint_error", "error", err)
+		return evalResult{tool: t, decision: domain.Deny} // fp vuoto, non esposto
+	}
 	// Inseriamo una closure deny, questa concentra tutti i percorsi di fallimento in un unico punto
 	//NOTE: Ricordiamo che una closure è una funzione anonima che sfrutta variabili con uno scope esterno a questa, tramite riferimento
 	deny := func(reason string, err error) evalResult {
