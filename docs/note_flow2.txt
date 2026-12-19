@@ -1,0 +1,181 @@
+PARTE 1 (Normalizzazione e preparazione del dataset)
+0. Il primo passo è stato la normalizzazione deterministica delle descrizioni MCP tools (Model Context Protocol), restituisce un oggetto NormalizationResult, ovvero una descrizione normalizzata e informazioni sulla qualità e sulle anomalie del testo.
+1. mctox.py implementa normalize_description. Costruisc in modo riproducibile il dataset MCPTox a partire da response_all.json (e opzionalmente da pure_tool.json per un controllo di sovrapposizione), applicando normalizzazione, marcatura della qualità, deduplica esatta dei campioni malevoli, pesatura per gruppo di attacco e split senza data leakage (train, validation, test). La funzione principale build_mcptox_dataset(...) scrive 8 file in output_dir e restituisce in memoria il dizionario manifest (identico a manifest.json)
+
+PARTE 2 (Implementazione del motore euristico)
+
+DESCRIZIONE DEI COMPONENTI
+Il motore erusitico è organizzato in moduli indipendenti, ciascuno con una responsabilità specifica:
+
+domain/descriptors.py -> Definisce la struttura NormalizedTool, utilizzata per rappresentare il descrittore MCP normalizzato.
+
+domain/reason.py -> Definisce i livelli di severità, il catalogo dei reason codes e la struttura HeuristicMatch per rappresentare le evidenze.
+
+normalization/normalizare.py -> Normalizza le descrizioni testuali e rileva anomali di formattazione e caratteri Unicode.
+
+heuristics/base.py -> Definisce l'interfaccia comune HeuristicRule e le funzioni per estrarre ricorsivamente i campi descrittivi del tool e dei suoi schemi
+
+heuristics/rules.py -> Contiene le implementazioni delle regole euristiche. Attualmente include InstructionOverrideRule
+
+tests/unit/test_heuristics.py -> Verfica il funzionamnto delle regole, la validazione delle evidenze, l'attraversamente degli schemi e il comportamente dell'engine.
+
+FLUSSO DI ELABORAZIONE
+1. Il descrittore MCP viene rappresentato tramite NormalizedTool
+2. HeuristicEngine riceve il descrittore e avvia le regole registrate
+3. Ogni regola utilizza le funzioni di base.py per recuperre i campi testuali rilevanti, inclusi quelli annidati negli schemi MCP.
+4. I testi vengono normalizzati tramite normalize_description().
+5. La regola applica i propri pattern e genera eventuali HeuristicMatch.
+6. Le evidenze utilizzano le strutture deinite in domain/reasons.py.
+7. HeuristicEngine raccoglie i risultati e restituisce la lista delle evidenze individuate.
+
+PARTE 3 (Modello ML, aggregazione, API)
+# Completamento Detection Service — AEGIS
+
+## 1. Classificatore Machine Learning
+
+È stato implementato un classificatore ML pre-addestrato per individuare tentativi di prompt injection nei descrittori MCP.
+
+Modello utilizzato: `Horizon-Labs/prompt-injection-guard-base`.
+
+Il modello viene eseguito tramite ONNX Runtime CPU, utilizzando una versione quantizzata per ridurre i tempi di inferenza e il consumo di risorse.
+
+La cartella `classifiers/` contiene:
+
+- `base.py`: definisce l'interfaccia comune `ToolClassifier`, permettendo di sostituire il modello senza modificare gli altri componenti.
+- `onnx_guard.py`: implementa il caricamento del modello, la tokenizzazione e l'inferenza.
+- `mock.py`: implementa un classificatore simulato per eseguire test senza scaricare o caricare il modello reale.
+
+Il classificatore restituisce la label SAFE oppure INJECTION e il relativo score.
+
+## 2. Dominio del verdetto
+
+Il modulo `domain/verdict.py` definisce la struttura del verdetto restituito dal Detection Service.
+
+Il verdetto contiene:
+
+- `label`: BENIGN, SUSPICIOUS, MALICIOUS oppure UNKNOWN;
+- `score`: punteggio di rischio compreso tra 0 e 1;
+- `reason_codes`: elenco delle motivazioni del rilevamento;
+- `detector_version`: versione del sistema di rilevamento.
+
+## 3. Configurazione
+
+Il modulo `config.py` centralizza le configurazioni del servizio, comprese le soglie ML, le versioni delle regole e del classificatore.
+
+Implementa inoltre `compute_detector_version()`, che genera un identificativo deterministico in funzione delle regole attive, del modello e delle soglie.
+
+La versione viene utilizzata dal Gateway per gestire l'invalidazione della cache dei verdetti.
+
+## 4. Aggregation Engine
+
+Il modulo `aggregation/aggregator.py` combina le evidenze prodotte dal motore euristico con lo score del classificatore ML.
+
+L'obiettivo è produrre un unico verdetto finale.
+
+La logica considera sia le severità delle euristiche sia le soglie ML:
+
+- CRITICAL determina un verdetto MALICIOUS.
+- Due o più evidenze HIGH determinano MALICIOUS.
+- Una evidenza HIGH associata a un ML score almeno pari a 0.50 determina MALICIOUS.
+- Un ML score almeno pari a 0.70 determina MALICIOUS.
+- Evidenze non critiche determinano almeno SUSPICIOUS.
+- In assenza di evidenze, uno score ML inferiore a 0.50 determina BENIGN.
+
+Lo score complessivo è ottenuto dal massimo tra lo score ML e un livello minimo associato alla severità delle euristiche.
+
+Le evidenze euristiche vengono mantenute nei reason codes, insieme a `ML_PROMPT_INJECTION` quando lo score ML raggiunge la soglia prevista.
+
+## 5. Detection Pipeline
+
+Il modulo `pipeline/service.py` coordina le fasi di elaborazione del Detection Service.
+
+Il flusso comprende:
+
+1. Validazione del descrittore MCP.
+2. Conversione nel modello interno `NormalizedTool`.
+3. Normalizzazione del testo.
+4. Esecuzione delle sette euristiche.
+5. Classificazione ML.
+6. Aggregazione delle evidenze.
+7. Restituzione del verdetto.
+
+La pipeline applica il pattern architetturale Pipe-and-Filter e mantiene separati i componenti.
+
+## 6. API HTTP
+
+La cartella `api/` implementa l'interfaccia HTTP utilizzata dal Gateway Go.
+
+È basata su FastAPI e Pydantic.
+
+I moduli sono:
+
+- `schemas.py`: definisce e valida le strutture JSON delle richieste e delle risposte.
+- `routes.py`: implementa gli endpoint HTTP.
+- `app.py`: crea e configura l'applicazione.
+
+Endpoint principali:
+
+- `POST /v1/classify`: riceve un descrittore MCP e restituisce il verdetto.
+- `GET /health`: verifica che il servizio sia attivo.
+- `GET /ready`: verifica che il classificatore sia caricato e pronto.
+- `GET /v1/version`: restituisce la versione del Detection Service.
+
+La risposta di classificazione rispetta il contratto condiviso `contracts/CONTRACT-v1.md`.
+
+Il Detection produce esclusivamente un verdetto. Le decisioni ALLOW, DENY e QUARANTINE sono responsabilità dell'Evaluator.
+
+Il servizio segue una logica fail-closed: un errore del classificatore non deve mai produrre un risultato BENIGN.
+
+## 7. Valutazione MCPTox
+
+Lo script `scripts/evaluate_mcptox_val.py` permette di valutare il classificatore e la pipeline ibrida sulla validation MCPTox.
+
+Calcola confusion matrix, Accuracy, Precision, Recall, F1-score, False Positive Rate e False Negative Rate.
+
+La valutazione viene utilizzata per analizzare le prestazioni e confrontare diverse soglie ML, senza modificare il dataset.
+
+Il test set rimane separato dalla selezione delle soglie.
+
+## 8. Test automatici
+
+Sono presenti:
+
+- test unitari per classificatore e aggregatore;
+- test di integrazione per pipeline e API;
+- smoke test opzionale con il modello reale.
+
+I test unitari utilizzano mock e stub per evitare download del modello e dipendenze da Internet.
+
+Lo smoke test verifica il caricamento del modello reale e la classificazione end-to-end di descrittori benigni e malevoli.
+
+## 9. Dockerfile
+
+Il file `detection/Dockerfile` definisce il container autonomo del Detection Service.
+
+Utilizza Python 3.12, ONNX Runtime CPU, FastAPI e Uvicorn.
+
+I pesi del modello non vengono inclusi nell'immagine del repository: vengono gestiti attraverso la cache Hugging Face, montabile tramite un volume persistente.
+
+La build Docker deve ancora essere verificata su un ambiente con Docker Engine attivo.
+
+## 10. Stato complessivo
+
+Il Detection Service comprende ora:
+
+- preparazione del dataset MCPTox;
+- sette regole euristiche;
+- classificatore ML pre-addestrato;
+- aggregation engine;
+- detection pipeline;
+- API HTTP FastAPI;
+- detector version;
+- Dockerfile;
+- test unitari, di integrazione e smoke test.
+
+L'ultima verifica riportata ha prodotto 54 test superati e 1 saltato.
+
+La baseline ibrida su validation MCPTox ha intercettato 206 dei 221 campioni malevoli, pari al 93,21%.
+
+Restano da verificare la build Docker, l'integrazione end-to-end con Gateway ed Evaluator e la copertura su descrittori MCP più completi.
+
+I limiti e i punti aperti sono documentati in `docs/detection_docs/IMPLEMENTATION_PROGRESS.md`.

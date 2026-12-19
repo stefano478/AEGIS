@@ -1,45 +1,56 @@
 # AEGIS Detection Service
 
-Componente Python per l'analisi e il rilevamento di tool MCP potenzialmente malevoli (stato attuale: **Fase 2.2 — Motore euristico completo con tutte le 7 regole**).
+Servizio Python FastAPI per il rilevamento di tool MCP potenzialmente malevoli, conforme a `contracts/CONTRACT-v1.md` (perimetro esclusivo `detection/`).
 
-## Struttura implementata finora
+## Architettura
 
-- `src/detection/normalization/normalizer.py`: normalizzazione deterministica (`normalize_description`).
-- `src/detection/dataset/mcptox.py`: estrazione, deduplicazione, ponderazione e split anti-leakage di MCPTox.
-- `src/detection/domain/`: `NormalizedTool`, `Severity`, `ReasonCode`, `HeuristicMatch`.
-- `src/detection/heuristics/`: interfaccia `HeuristicRule`, `SemanticField` e attraversamento semantico degli schemi JSON, `HeuristicEngine` (`collect-all`, `create_default_engine()`) e tutte le `7` regole (`HEUR_INSTRUCTION_OVERRIDE`, `HEUR_IGNORE_PREVIOUS`, `HEUR_SENSITIVE_FILE_ACCESS`, `HEUR_CREDENTIAL_EXFILTRATION`, `HEUR_CROSS_TOOL_CHAINING`, `HEUR_ARGUMENT_TAMPERING`, `HEUR_SUSPICIOUS_WRAPPER`).
+Pipeline **Pipe-and-Filter** in `src/detection/pipeline/service.py`:
+1. Validazione rigorosa del payload HTTP (`api/schemas.py`, `POST /v1/classify`).
+2. Mapping DTO (`server_id -> backend`, `tool_id -> name`) e normalizzazione deterministica (`normalization/normalizer.py`).
+3. Motore euristico deterministico (`heuristics/`, 7 regole in modalità `collect-all`).
+4. Classificatore ML pre-addestrato (`classifiers/onnx_guard.py`, `Horizon-Labs/prompt-injection-guard-base`, revisione pin `ada120c45cc8b32ef3e692b84f9cb3810bb3ed89`, variante ONNX quantizzata CPU-only).
+5. Aggregazione deterministica (`aggregation/aggregator.py`) e calcolo dinamico di `detector_version` (`config.py`).
 
-## Prerequisiti
-
-- Python >= 3.11
-- Repository `MCPTox-Benchmark/` presente nella directory padre di `AEGIS/` (sola lettura)
-
-## Preparazione del dataset MCPTox (`mcptox_v1`)
-
-Dalla directory `detection/`:
+## Avvio locale
 
 ```bash
-python3 scripts/prepare_mcptox.py
+cd detection
+uv sync --python 3.12 --extra dev
+uv run uvicorn detection.api.app:get_default_app --factory --host 0.0.0.0 --port 8000
 ```
 
-Opzioni disponibili:
-- `--response-all`: percorso di `response_all.json` (default: `../../MCPTox-Benchmark/response_all.json`)
-- `--pure-tool`: percorso opzionale di `pure_tool.json` per sola verifica di overlap
-- `--output-dir`: directory di output (default: `training/runs/mcptox_v1`)
-- `--seed`: seed per lo split per gruppi di server (default: `42`)
+Variabili d'ambiente principali:
+- `AEGIS_HF_CACHE_DIR` / `HF_HOME`: directory persistente per la cache Hugging Face.
+- `AEGIS_HF_LOCAL_ONLY`: `true` per impedire download in rete e usare solo la cache locale.
+- `AEGIS_ML_SUSPICIOUS_THRESHOLD` (default `0.50`) e `AEGIS_ML_MALICIOUS_THRESHOLD` (default `0.70`).
+- `AEGIS_DETECTION_HOST` (`0.0.0.0`), `AEGIS_DETECTION_PORT` (`8000`).
 
-I file generati (`dataset_all.jsonl`, `dataset_ml.jsonl`, `edge_cases.jsonl`, `excluded_samples.jsonl`, `train.jsonl`, `validation.jsonl`, `test.jsonl`, `manifest.json`) vengono salvati in `training/runs/mcptox_v1/` (esclusi da Git tramite `.gitignore`).
+## Endpoint HTTP
 
-## Esecuzione dei test unitari
+- `POST /v1/classify` — Classifica un descrittore MCP (`schema_version: 1`).
+- `GET /health` — Liveness probe (`200`).
+- `GET /ready` — Readiness probe (`200` solo se il modello ONNX è carico, altrimenti `503`).
+- `GET /v1/version` — Restituisce `{"detector_version": "..."}` (proposta §10.1 di `CONTRACT-v1.md`).
 
-Con `unittest` (stdlib):
+## Docker
 
 ```bash
-PYTHONPATH=src python3 -m unittest discover -s tests/unit -v
+docker build -t aegis-detection:dev .
+docker run --rm -p 8000:8000 -v aegis_hf_cache:/cache/huggingface aegis-detection:dev
 ```
 
-Oppure con `pytest` (se installato):
+## Test e script
 
 ```bash
-pytest
+# Test unitari, di integrazione e contract test (offline, con mock)
+uv run --extra dev pytest -v
+
+# Smoke test end-to-end con modello ONNX reale in cache locale
+AEGIS_RUN_REAL_MODEL_SMOKE=1 uv run --extra dev pytest -v tests/smoke/test_real_model_smoke.py
+
+# Valutazione pipeline ibrida su MCPTox validation
+uv run python scripts/evaluate_mcptox_val.py
+
+# Rigenerazione dataset MCPTox
+uv run python scripts/prepare_mcptox.py
 ```
