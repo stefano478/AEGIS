@@ -22,6 +22,7 @@ type vectorFile struct {
 	} `json:"vectors"`
 }
 
+// NOTE: I test di qua sotto sono stati correttamente superati
 func TestFingerprintConformance(t *testing.T) {
 	b, err := os.ReadFile("../../../contracts/fingerprint-vectors.json")
 	if err != nil {

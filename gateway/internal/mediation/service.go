@@ -28,7 +28,8 @@ type Deps struct {
 // accedervi tramite Service stesso
 type Service struct {
 	Deps
-	detectTimeOut time.Duration
+	detectTimeout time.Duration
+	policyTimeout time.Duration
 	// Aggiungiamo una nuova proprietà all'interno di Service
 	maxConcurrency int //NOTE: Fondamentale poichè teoricamente la funzione evaluate deve intersecarsi con il classificatore ML e le policy
 	// Le chiamate devono essere effettuate in parallelo
@@ -48,18 +49,18 @@ type evalResult struct {
 // inoltre inserire la tupla puntatore, errore, ci permette di capire al volo
 // che se l'errore è diverso da nil, allora anche il puntatore restituito
 // sarà nil
-func New(d Deps, detectTimeOut time.Duration, maxConcurrency int) (*Service, error) {
+func New(d Deps, detectTimeout time.Duration, policyTimeout time.Duration, maxConcurrency int) (*Service, error) {
 	//NOTE: La validazione diretta dei campi risulta più efficiente rispetto all'utilizzo di reflect
 	if d.Backend == nil || d.Detector == nil || d.Policy == nil || d.Cache == nil || d.Audit == nil || d.Registry == nil || d.Log == nil {
 		return nil, errors.New("mediation: Missing dependency")
 	} // La presenza di due if sequenziali aumenta l'idiomacità
-	if detectTimeOut <= 0 {
+	if detectTimeout <= 0 {
 		return nil, errors.New("mediation: Timeout must be positive")
 	}
 	if maxConcurrency <= 0 {
 		return nil, errors.New("mediation: Max Concurrency must be greater than zero") //TODO: va bene passarlo così?
 	}
-	return &Service{Deps: d, detectTimeOut: detectTimeOut, maxConcurrency: maxConcurrency}, nil
+	return &Service{Deps: d, detectTimeout: detectTimeout, policyTimeout: policyTimeout, maxConcurrency: maxConcurrency}, nil
 }
 
 // DiscoverTools implementa il flusso A (orchestrazione dei passi dal 3 al 10, vedi note per chiarimenti)
@@ -156,7 +157,7 @@ func (s *Service) evaluate(ctx context.Context, t domain.Tool) evalResult {
 	key := CacheKey{Fingerprint: fp, DetectorVersion: s.Detector.Version()}
 	v, hit := s.Cache.Get(ctx, key) // in questo modo evitiamo il fenomento di shadowing di v
 	if !hit {
-		dctx, cancel := context.WithTimeout(ctx, s.detectTimeOut)
+		dctx, cancel := context.WithTimeout(ctx, s.detectTimeout)
 		var err error
 		//WARN: Attenzione all'operatore := si tratta di dichiarazione e assegnazione
 		// in questo caso bisogna usare solo quello di dichiarazione =
@@ -167,10 +168,21 @@ func (s *Service) evaluate(ctx context.Context, t domain.Tool) evalResult {
 		}
 		s.Cache.Put(ctx, key, v)
 	}
-
-	d, err := s.Policy.Decide(ctx, t, v)
+	// NUOVO: timeout anche sulla policy
+	pctx, pcancel := context.WithTimeout(ctx, s.policyTimeout)
+	out, err := s.Policy.Decide(pctx, t, v)
+	pcancel()
 	if err != nil {
-		return deny("Policy error", err)
+		return deny("policy error", err)
 	}
-	return evalResult{tool: t, fp: fp, decision: d}
+	// NUOVO: controllo incrociato dell'impronta (contratto §6 punto 5)
+	if out.Fingerprint != fp {
+		return deny("fingerprint_mismatch", fmt.Errorf("local %q, policy %q", fp, out.Fingerprint))
+	}
+
+	s.Log.Info("tool evaluated", "tool", t.Name, "decision", out.Decision,
+		"policy_id", out.PolicyID, "policy_version", out.PolicyVersion,
+		"approval_id", out.ApprovalID, "audit_event_id", out.AuditEventID)
+	return evalResult{tool: t, fp: fp, decision: out.Decision}
+
 }

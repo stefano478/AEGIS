@@ -20,7 +20,7 @@ type Detector interface {
 
 // POLICYENGINE: trasforma il verdetto in una decisione
 type PolicyEngine interface {
-	Decide(ctx context.Context, t domain.Tool, v domain.Verdict) (domain.Decision, error)
+	Decide(ctx context.Context, t domain.Tool, v domain.Verdict) (domain.PolicyOutcome, error)
 }
 
 // CACHEKEY: impronta + versione del detector
