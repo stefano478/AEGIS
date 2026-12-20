@@ -156,6 +156,7 @@ func (s *Service) evaluate(ctx context.Context, t domain.Tool) evalResult {
 	}
 	key := CacheKey{Fingerprint: fp, DetectorVersion: s.Detector.Version()}
 	v, hit := s.Cache.Get(ctx, key) // in questo modo evitiamo il fenomento di shadowing di v
+	detectorFailed := false
 	if !hit {
 		dctx, cancel := context.WithTimeout(ctx, s.detectTimeout)
 		var err error
@@ -163,10 +164,19 @@ func (s *Service) evaluate(ctx context.Context, t domain.Tool) evalResult {
 		// in questo caso bisogna usare solo quello di dichiarazione =
 		v, err = s.Detector.Classify(dctx, t)
 		cancel()
-		if err != nil {
-			return deny("detector error", err)
+		switch {
+		case err == nil:
+			s.Cache.Put(ctx, key, v)
+		case ctx.Err() != nil:
+			// il chiamante ha annullato, non serve ricorrere alla policy
+			return deny("canceled", ctx.Err())
+		default:
+			reason := detectorFailureReason(err)
+			s.Log.Warn("detector failed: UNKNOWN verdict forwarded to policy",
+				"tool", t.Name, "reason", reason, "error", err)
+			v = domain.UnknownVerdict(reason) // mai in cache
+			detectorFailed = true
 		}
-		s.Cache.Put(ctx, key, v)
 	}
 	// NUOVO: timeout anche sulla policy
 	pctx, pcancel := context.WithTimeout(ctx, s.policyTimeout)
@@ -179,10 +189,28 @@ func (s *Service) evaluate(ctx context.Context, t domain.Tool) evalResult {
 	if out.Fingerprint != fp {
 		return deny("fingerprint_mismatch", fmt.Errorf("local %q, policy %q", fp, out.Fingerprint))
 	}
+	// NUOVO: difesa a strati. Con un verdetto sintetico, un Allow è un errore della policy.
+	if detectorFailed && out.Decision.Exposable() {
+		return deny("policy_allowed_unknown_verdict", nil)
+	}
 
 	s.Log.Info("tool evaluated", "tool", t.Name, "decision", out.Decision,
 		"policy_id", out.PolicyID, "policy_version", out.PolicyVersion,
 		"approval_id", out.ApprovalID, "audit_event_id", out.AuditEventID)
 	return evalResult{tool: t, fp: fp, decision: out.Decision}
 
+}
+
+// Funzione di classificazione dell'errore
+func detectorFailureReason(err error) string {
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return ReasonDetectorTimeout
+	case errors.Is(err, ErrDetectorUnavailable):
+		return ReasonDetectorUnavailable
+	case errors.Is(err, ErrDetectorInvalidResponse):
+		return ReasonDetectorInvalidResponse
+	default:
+		return ReasonDetectorError
+	}
 }

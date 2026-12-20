@@ -2,6 +2,7 @@ package mediation
 
 import (
 	"context"
+	"errors"
 
 	"github.com/stefano478/AEGIS/gateway/internal/domain"
 )
@@ -17,6 +18,20 @@ type Detector interface {
 	Classify(ctx context.Context, t domain.Tool) (domain.Verdict, error)
 	Version() string
 }
+
+// Errori che un adapter Detector può avvolgere con %w per far distinguere la causa.
+var (
+	ErrDetectorUnavailable     = errors.New("detector unavailable")      // es. HTTP 503
+	ErrDetectorInvalidResponse = errors.New("detector invalid response") // risposta che viola il contratto
+)
+
+// Reason code del verdetto sintetico (contratto §4.3).
+const (
+	ReasonDetectorTimeout         = "detector_timeout"
+	ReasonDetectorUnavailable     = "detector_unavailable"
+	ReasonDetectorInvalidResponse = "detector_invalid_response"
+	ReasonDetectorError           = "detector_error"
+)
 
 // POLICYENGINE: trasforma il verdetto in una decisione
 type PolicyEngine interface {
