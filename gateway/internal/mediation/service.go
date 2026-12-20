@@ -166,7 +166,12 @@ func (s *Service) evaluate(ctx context.Context, t domain.Tool) evalResult {
 		cancel()
 		switch {
 		case err == nil:
-			s.Cache.Put(ctx, key, v)
+			if v.DetectorVersion == key.DetectorVersion {
+				s.Cache.Put(ctx, key, v)
+			} else {
+				s.Log.Warn("detector version changed during classification: verdict not cached",
+					"tool", t.Name, "key_version", key.DetectorVersion, "verdict_version", v.DetectorVersion)
+			}
 		case ctx.Err() != nil:
 			// il chiamante ha annullato, non serve ricorrere alla policy
 			return deny("canceled", ctx.Err())
