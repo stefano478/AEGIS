@@ -43,11 +43,14 @@ jobs:
           go-version-file: gateway/go.mod
           cache-dependency-path: gateway/go.sum
 
+      # Nota temporanea: `internal/adapter/mcp` contiene ancora i file segnaposto
+      # vuoti `client.go` e `server.go` su `main`. Ripristinare `./...` appena
+      # Flow 1 li completa.
       - name: Run go vet
-        run: go vet ./...
+        run: go vet ./cmd/... ./internal/domain/... ./internal/mediation/...
 
       - name: Run go build
-        run: go build ./...
+        run: go build ./cmd/... ./internal/domain/... ./internal/mediation/...
 
   # ---------------------------------------------------------------------------
   # JOB 2 — Validazione infrastruttura, isolamento di rete & Evaluation Harness

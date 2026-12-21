@@ -28,7 +28,7 @@ WORKDIR /src
 # Installiamo i certificati delle Certification Authority (CA) senza salvare
 # l'indice locale di apk (`--no-cache`) per verificare connessioni TLS durante
 # il download dei moduli Go.
-RUN apk add --no-cache ca-certificates curl \
+RUN apk add --no-cache ca-certificates
 
 # Copiamo prima solo `go.mod` e `go.sum` ed eseguiamo `go mod download`:
 # sfruttiamo la layer cache di Docker così, se cambia solo il codice sorgente
@@ -60,7 +60,7 @@ FROM alpine:3.21 AS runtime
 # - -H        : nessuna home directory superflua
 # - -u 10001  : UID numerico fisso > 10000 per evitare collisioni con utenti
 #               di sistema sull'host (principio del minimo privilegio).
-RUN apk add --no-cache ca-certificates \
+RUN apk add --no-cache ca-certificates curl \
     && adduser -D -H -u 10001 aegis
 
 WORKDIR /app
