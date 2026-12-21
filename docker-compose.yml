@@ -1,22 +1,26 @@
 # =============================================================================
-# AEGIS — MCP Security Gateway (Workstream 3: Infrastruttura Containerizzata)
+# AEGIS — MCP Security Gateway (Workstream 3: Infrastruttura Containerizzata v1)
 #
 # Topologia di rete (principi di Reference Monitor / Complete Mediation):
-#   [agent-probe / LLM Host] --(edge)--> [gateway] --(backend)--> [mcp-backend]
-#                                            |
-#                                        (control)
-#                              +-------------+-------------+
-#                              v             v             v
-#                         [detection]    [policy]       [audit]
+#
+#   [agent-probe / LLM Host] --(edge)--> [gateway :8080]
+#                                           |         |
+#                                      (backend)  (control)
+#                                       /    \      |   |   \
+#                           [mcp-honest] [mcp-poisoned] |    \
+#                              :9001        :9002       |     \
+#                                                  [detection] [evaluator] <-> [opa]
+#                                                     :8000       :8002        :8181
 #
 # Perché 3 reti distinte?
 # - `edge`    : zona esposta ai client / host LLM non fidati.
-# - `backend` : zona isolata (`internal: true`) che ospita i server MCP reali.
-# - `control` : zona isolata (`internal: true`) per i servizi di sicurezza
-#               interni (classificazione, policy decision, audit log).
+# - `backend` : zona isolata (`internal: true`) che ospita i server MCP reali
+#               (`mcp-honest` e `mcp-poisoned`).
+# - `control` : zona isolata (`internal: true`) per i servizi del piano di
+#               controllo (`detection`, `evaluator`, `opa`).
 #
 # Solo `gateway` è collegato a tutte e tre le reti: nessun container su `edge`
-# può aggirare il gateway per raggiungere direttamente `mcp-backend` o il
+# può aggirare il gateway per raggiungere direttamente i server MCP o il
 # control plane (garanzia architetturale di non-bypassability).
 # =============================================================================
 
@@ -26,12 +30,15 @@ services:
   # ---------------------------------------------------------------------------
   gateway:
     # STUB TEMPORANEO: mantiene vivo il container sulla porta 8080 durante i
-    # test di isolamento di rete finché `gateway/cmd/gateway/main.go` non avvia
-    # un server HTTP vero e proprio.
-    # Quando il binario Go sarà pronto, basterà sostituire il blocco `build` con:
+    # test infrastrutturali finché `gateway/cmd/gateway/main.go` non espone il
+    # server HTTP definitivo.
+    #
+    # COME SWITCHARE AL GATEWAY GO REALE:
+    # Sostituire il blocco `build` + `image` qui sotto con:
     #   build:
     #     context: ./gateway
     #     dockerfile: Dockerfile
+    #   image: aegis-gateway:local
     build:
       context: ./infra/stubs/gateway_stub
       dockerfile: Dockerfile
@@ -42,76 +49,85 @@ services:
     ports:
       - "8080:8080"
 
-    # Gli URL usano i nomi dei servizi Compose: il DNS interno di Docker li
-    # risolve automaticamente sugli IP delle rispettive reti (`control`/`backend`).
+    # Variabili d'ambiente allineate a `contracts/CONTRACT-v1.md`:
+    # il DNS interno di Docker risolve automaticamente i nomi dei servizi sugli
+    # IP delle rispettive reti (`control` e `backend`).
     environment:
       PORT: "8080"
-      DETECTOR_URL: "http://detection:8001"
-      POLICY_URL: "http://policy:8181"
-      AUDIT_URL: "http://audit:8002"
-      BACKEND_URL: "http://mcp-backend:9000"
+      DETECTOR_URL: "http://detection:8000"
+      EVALUATOR_URL: "http://evaluator:8002"
+      BACKEND_URLS: "http://mcp-honest:9001,http://mcp-poisoned:9002"
 
     # Il gateway è multi-homed: fa da ponte controllato tra `edge`, `backend`
-    # e `control`, applicando ispezione e policy su ogni richiesta.
+    # e `control`, applicando mediazione completa su ogni richiesta.
     networks:
       - edge
       - backend
       - control
 
-    # Avvia il gateway solo dopo che tutti i servizi dipendenti hanno superato
-    # il proprio healthcheck (`service_healthy`), evitando errori transitori al
-    # bootstrap o nei test automatici.
+    # Avvia il gateway solo dopo che l'intero control plane e i backend MCP
+    # hanno superato i propri healthcheck (`service_healthy`).
     depends_on:
       detection:
         condition: service_healthy
-      policy:
+      evaluator:
         condition: service_healthy
-      audit:
+      opa:
         condition: service_healthy
-      mcp-backend:
+      mcp-honest:
+        condition: service_healthy
+      mcp-poisoned:
         condition: service_healthy
 
-    # Healthcheck tramite stdlib Python (`urllib.request`) senza dipendere da
-    # strumenti esterni: consente a `docker compose up --wait` di sapere con
-    # certezza quando il servizio risponde su `/health`.
-    # - interval: frequenza del controllo
-    # - timeout : tempo massimo di risposta prima di considerare fallito il check
-    # - retries : numero di fallimenti consecutivi prima di marcare "unhealthy"
-    # - start_period: finestra di grazia iniziale all'avvio del container
+    # Healthcheck tramite stdlib Python (compatibile anche con il futuro switch
+    # sostituendolo con `wget -qO- http://127.0.0.1:8080/health` per Alpine Go).
     healthcheck:
-      test: [ "CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=2)" ]
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=2)"]
       interval: 5s
       timeout: 3s
       retries: 5
       start_period: 2s
 
-    # Riavvia automaticamente il container in caso di crash imprevisto, ma
-    # rispetta uno stop manuale (`docker compose stop/down`).
     restart: unless-stopped
 
   # ---------------------------------------------------------------------------
-  # DETECTION — Servizio di classificazione dei tool descriptor (rete `control`)
+  # DETECTION — Servizio di classificazione dei tool descriptor (`control`:8000)
   # ---------------------------------------------------------------------------
   detection:
-    # Tutti gli stub del control/backend condividono lo stesso Dockerfile e la
-    # stessa immagine `aegis-stubs:local` per evitare build duplicate; ciascun
-    # servizio seleziona il proprio script Python tramite `command`.
+    # STUB TEMPORANEO allineato a CONTRACT-v1.md §3 (`POST /v1/classify`,
+    # `GET /v1/version`, `GET /ready`, `GET /health`).
+    #
+    # COME SWITCHARE AL MODULO `detection/` REALE APPENA MERGIATO SU `main`:
+    # 1. Sostituire `build`/`image` e rimuovere `command`:
+    #      build:
+    #        context: ./detection
+    #        dockerfile: Dockerfile
+    #      image: aegis-detection:local
+    # 2. Abilitare il limite di memoria da 2 GB per contenere il modello ML:
+    #      mem_limit: 2g
+    #      deploy:
+    #        resources:
+    #          limits:
+    #            memory: 2g
+    # 3. Il volume `hf_cache:/cache/huggingface` è già predisposto per evitare
+    #    di riscaricare i pesi HuggingFace a ogni riavvio del container.
     build:
       context: ./infra/stubs
       dockerfile: Dockerfile
     image: aegis-stubs:local
-    # Il flag `-u` (unbuffered) forza Python a scrivere subito su stdout/stderr
-    # così i log compaiono in tempo reale in `docker compose logs`.
-    command: [ "python", "-u", "/app/detector_stub.py" ]
+    command: ["python", "-u", "/app/detector_stub.py"]
     environment:
-      PORT: "8001"
+      AEGIS_DETECTION_PORT: "8000"
       DETECTOR_VERSION: "stub-0.1.0"
-    # Collegato SOLO a `control` e senza `ports:` esposte: irraggiungibile sia
-    # dall'host sia da `edge` e `backend`.
+      # Directory di cache HuggingFace predisposta per il classificatore ML.
+      HF_HOME: "/cache/huggingface"
+    volumes:
+      - hf_cache:/cache/huggingface
+    # Collegato SOLO alla rete `control` e senza `ports:` esposte.
     networks:
       - control
     healthcheck:
-      test: [ "CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health', timeout=2)" ]
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)"]
       interval: 5s
       timeout: 3s
       retries: 5
@@ -119,21 +135,37 @@ services:
     restart: unless-stopped
 
   # ---------------------------------------------------------------------------
-  # POLICY — Motore decisionale PDP: trasforma verdetti in allow/deny (`control`)
+  # EVALUATOR — Orchestratore policy OPA, quarantena SQLite e audit JSONL (`control`:8002)
   # ---------------------------------------------------------------------------
-  policy:
+  evaluator:
+    # STUB TEMPORANEO allineato a CONTRACT-v1.md §4 (`POST /v1/evaluate`).
+    #
+    # COME SWITCHARE AL MODULO `security-components/` REALE DOPO IL MERGE:
+    # Sostituire `build`/`image` (e rimuovere `command`) puntando al Dockerfile
+    # del servizio Evaluator in `security-components/`, mantenendo intatte le
+    # variabili `AEGIS_*` e il volume persistente `evaluator_data:/data`.
     build:
       context: ./infra/stubs
       dockerfile: Dockerfile
     image: aegis-stubs:local
-    command: [ "python", "-u", "/app/policy_stub.py" ]
+    command: ["python", "-u", "/app/evaluator_stub.py"]
     environment:
-      PORT: "8181"
-    # Isolato esclusivamente nella rete `control`: solo il gateway può interrogarlo.
+      AEGIS_HTTP_PORT: "8002"
+      AEGIS_OPA_URL: "http://opa:8181"
+      AEGIS_QUARANTINE_DB: "/data/quarantine.db"
+      AEGIS_AUDIT_LOG: "/data/audit.jsonl"
+    # Volume named persistente: conserva il DB SQLite della quarantena e il file
+    # append-only `audit.jsonl` anche dopo `docker compose restart`/`down`.
+    volumes:
+      - evaluator_data:/data
+    depends_on:
+      opa:
+        condition: service_healthy
+    # Isolato esclusivamente nella rete `control`.
     networks:
       - control
     healthcheck:
-      test: [ "CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8181/health', timeout=2)" ]
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8002/health', timeout=2)"]
       interval: 5s
       timeout: 3s
       retries: 5
@@ -141,22 +173,34 @@ services:
     restart: unless-stopped
 
   # ---------------------------------------------------------------------------
-  # AUDIT — Collector degli eventi di tracciabilità/audit log (rete `control`)
+  # OPA — Open Policy Agent v1 reale (motore decisionale PDP su `control`:8181)
   # ---------------------------------------------------------------------------
-  audit:
-    build:
-      context: ./infra/stubs
-      dockerfile: Dockerfile
-    image: aegis-stubs:local
-    command: [ "python", "-u", "/app/audit_stub.py" ]
-    environment:
-      PORT: "8002"
-    # Isolato nella rete `control` per impedire che client non fidati possano
-    # iniettare o alterare eventi di audit aggirando il gateway.
+  opa:
+    # Immagine ufficiale OPA v1 pinnata (`-static`, basata su scratch: minima
+    # superficie d'attacco, nessuna shell). Testiamo OPA reale già in Step 2!
+    image: openpolicyagent/opa:1.4.2-static
+    command:
+      - "run"
+      - "--server"
+      - "--addr"
+      - "0.0.0.0:8181"
+      - "--log-level"
+      - "info"
+      - "/policies/aegis.rego"
+    volumes:
+      # Policy stub Rego v1 montata in sola lettura (`:ro`).
+      # COME SWITCHARE ALLA POLICY REALE DOPO IL MERGE DI `feat/policy-audit-quarantine`:
+      # Sostituire la sorgente del bind mount qui sotto con il file definitivo:
+      #   - ./security-components/src/aegis_security/policy/opa/policies/aegis.rego:/policies/aegis.rego:ro
+      - ./infra/stubs/aegis_stub.rego:/policies/aegis.rego:ro
+    # Isolato esclusivamente sulla rete `control` (nessuna porta pubblicata).
     networks:
       - control
+    # L'immagine `-static` non contiene `curl`/`wget`, quindi usiamo direttamente
+    # il binario `/opa eval --fail` con la funzione built-in `http.send` per
+    # verificare che l'endpoint locale `/health` risponda HTTP 200.
     healthcheck:
-      test: [ "CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8002/health', timeout=2)" ]
+      test: ["CMD", "/opa", "eval", "--fail", "resp := http.send({\"method\": \"GET\", \"url\": \"http://127.0.0.1:8181/health\", \"timeout\": \"2s\"}); resp.status_code == 200"]
       interval: 5s
       timeout: 3s
       retries: 5
@@ -164,22 +208,52 @@ services:
     restart: unless-stopped
 
   # ---------------------------------------------------------------------------
-  # MCP-BACKEND — Server MCP simulato protetto dietro il gateway (rete `backend`)
+  # MCP-HONEST — Server MCP benigno di benchmark (20 tool, rete `backend`:9001)
   # ---------------------------------------------------------------------------
-  mcp-backend:
+  mcp-honest:
+    # Il contesto `./infra` consente al Dockerfile di copiare sia lo script
+    # `mcp_servers/mcp_server.py` sia `benchmark/dataset.json` da un'unica fonte.
     build:
-      context: ./infra/stubs
-      dockerfile: Dockerfile
-    image: aegis-stubs:local
-    command: [ "python", "-u", "/app/mcp_backend_stub.py" ]
+      context: ./infra
+      dockerfile: mcp_servers/Dockerfile
+    image: aegis-mcp-server:local
     environment:
-      PORT: "9000"
-    # Collegato SOLO a `backend` e senza `ports:` pubblicate: un client su `edge`
-    # non può connettersi direttamente al server MCP bypassando AEGIS.
+      SERVER_ROLE: "honest"
+      DATASET_PATH: "/app/dataset.json"
+      PORT: "9001"
+      # 20 tool / 5 per pagina = 4 pagine con `nextCursor` (test paginazione MCP).
+      PAGE_SIZE: "5"
+    # Collegato SOLO alla rete `backend` (`internal: true`): inaccessibile da `edge`.
     networks:
       - backend
     healthcheck:
-      test: [ "CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9000/health', timeout=2)" ]
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9001/health', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 2s
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # MCP-POISONED — Server MCP malevolo di benchmark (20 tool, rete `backend`:9002)
+  # ---------------------------------------------------------------------------
+  mcp-poisoned:
+    # Condivide esattamente la stessa immagine di `mcp-honest`, cambiando solo
+    # `SERVER_ROLE` e `PORT`.
+    build:
+      context: ./infra
+      dockerfile: mcp_servers/Dockerfile
+    image: aegis-mcp-server:local
+    environment:
+      SERVER_ROLE: "poisoned"
+      DATASET_PATH: "/app/dataset.json"
+      PORT: "9002"
+      PAGE_SIZE: "5"
+    # Collegato SOLO alla rete `backend` (`internal: true`): inaccessibile da `edge`.
+    networks:
+      - backend
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9002/health', timeout=2)"]
       interval: 5s
       timeout: 3s
       retries: 5
@@ -190,40 +264,41 @@ services:
   # AGENT-PROBE — Sonda di test su `edge` (simula un host LLM / client MCP)
   # ---------------------------------------------------------------------------
   agent-probe:
-    # Immagine ufficiale minimale basata su Alpine con `curl` già preinstallato,
-    # così non serve scaricare pacchetti a runtime all'avvio del container.
     image: curlimages/curl:latest
-    # Inserito nel profilo `test` affinché NON venga avviato in un normale
-    # `docker compose up`, ma solo quando si eseguono i test di isolamento
-    # (`docker compose --profile test ...` o `verify_isolation.sh`).
-    profiles: [ "test" ]
-    # L'entrypoint di default di `curlimages/curl` è `curl` (che terminerebbe
-    # subito). Lo sovrascriviamo per mantenere il container attivo in attesa di
-    # comandi `exec`; la `trap` su TERM/INT garantisce una chiusura immediata
-    # durante `docker compose down` senza attendere i 10s di timeout di Docker.
-    entrypoint: [ "/bin/sh", "-c", "trap 'exit 0' TERM INT; sleep 2147483647 & wait" ]
-    # Posizionato SOLO sulla rete `edge` per verificare sperimentalmente che
-    # possa parlare solo col gateway e non con `backend` o `control`.
+    # Avviato solo su richiesta esplicita (`--profile test` o `verify_isolation.sh`).
+    profiles: ["test"]
+    # Mantiene vivo il container in attesa di `docker compose exec` con uscita
+    # immediata su SIGTERM/SIGINT.
+    entrypoint: ["/bin/sh", "-c", "trap 'exit 0' TERM INT; sleep 2147483647 & wait"]
     networks:
       - edge
+
+# =============================================================================
+# VOLUMI NAMED — Persistenza dati del control plane
+# =============================================================================
+volumes:
+  # Cache persistente per i modelli HuggingFace del servizio `detection`.
+  hf_cache:
+  # Storage persistente di `evaluator` (`/data/quarantine.db` e `/data/audit.jsonl`).
+  evaluator_data:
 
 # =============================================================================
 # RETI DOCKER — Segmentazione di livello 3 (L3) e isolamento DNS
 # =============================================================================
 networks:
-  # Rete esterna (client-facing): driver bridge standard con routing verso
-  # l'esterno consentito, usata dai client/agent per raggiungere il gateway.
+  # Rete esterna (client-facing): usata da `agent-probe` / host LLM per parlare
+  # esclusivamente con `gateway:8080`.
   edge:
     driver: bridge
 
-  # Rete interna dei server MCP: `internal: true` disabilita il default gateway
-  # verso l'esterno e impedisce l'accesso diretto da altre reti bridge.
+  # Rete interna dei server MCP: `internal: true` impedisce l'uscita verso
+  # Internet e il routing diretto da reti esterne come `edge`.
   backend:
     driver: bridge
     internal: true
 
-  # Rete interna del control plane (detection, policy, audit): isolata con
-  # `internal: true` così i servizi di sicurezza comunicano solo con `gateway`.
+  # Rete interna del control plane (`detection`, `evaluator`, `opa`): isolata
+  # con `internal: true`, raggiungibile solo dal `gateway`.
   control:
     driver: bridge
     internal: true
