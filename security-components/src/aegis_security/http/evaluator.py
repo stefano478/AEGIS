@@ -110,6 +110,10 @@ def create_app(evaluator: Any) -> FastAPI:
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     app.state.evaluator = evaluator
 
+    @app.get("/health")
+    async def health() -> Response:
+        return _json_response(200, {"status": "ok"})
+
     @app.post("/v1/evaluate")
     async def evaluate(request: Request) -> Response:
         if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
