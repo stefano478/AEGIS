@@ -36,6 +36,8 @@ detection/models/
 detection/training/runs/
 evaluation/data/raw/
 evaluation/results/
+infra/eval/results/*.json
+infra/eval/results/*.md
 *.onnx
 *.safetensors
 *.pt

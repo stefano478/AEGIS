@@ -273,6 +273,36 @@ services:
     networks:
       - edge
 
+  # ---------------------------------------------------------------------------
+  # EVAL-HARNESS — Benchmark end-to-end di detection, latenza e Flusso B (`edge`)
+  # ---------------------------------------------------------------------------
+  eval-harness:
+    # Condivide il contesto `./infra` per copiare `eval/run_benchmark.py` e la
+    # ground truth `benchmark/dataset.json` senza duplicazioni.
+    build:
+      context: ./infra
+      dockerfile: eval/Dockerfile
+    image: aegis-eval-harness:local
+    # Inserito nel profilo `eval`: NON parte con un normale `docker compose up`,
+    # ma si esegue on-demand con:
+    #   docker compose --profile eval run --rm eval-harness
+    profiles: ["eval"]
+    depends_on:
+      gateway:
+        condition: service_healthy
+    environment:
+      GATEWAY_URL: "http://gateway:8080/mcp"
+      DATASET_PATH: "/app/dataset.json"
+      OUTPUT_DIR: "/results"
+    # Bind mount per esportare `results.json` e `report.md` sul filesystem host
+    # (ignorati da Git tranne `.gitkeep`) e caricarli come artifact in CI.
+    volumes:
+      - ./infra/eval/results:/results
+    # Collegato SOLO alla rete `edge`: parla esclusivamente col `gateway`,
+    # simulando un host LLM non fidato e verificando la non-bypassability.
+    networks:
+      - edge
+
 # =============================================================================
 # VOLUMI NAMED — Persistenza dati del control plane
 # =============================================================================
