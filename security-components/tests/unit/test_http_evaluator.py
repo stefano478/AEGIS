@@ -46,6 +46,14 @@ class HTTPAdapterTests(unittest.TestCase):
     def post_raw(self, body):
         return self.client.post("/v1/evaluate", content=body, headers={"content-type": "application/json"})
 
+    def test_health_returns_exact_status_without_calling_evaluator(self):
+        response = self.client.get("/health")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers["content-type"], "application/json; charset=utf-8")
+        self.assertEqual(response.json(), {"status": "ok"})
+        self.evaluator.evaluate.assert_not_called()
+
     def test_valid_request_calls_evaluator_once_and_returns_exact_fields(self):
         self.evaluator.evaluate.return_value = self.result()
         response = self.client.post("/v1/evaluate", json=valid_request())
