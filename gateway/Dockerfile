@@ -28,7 +28,7 @@ WORKDIR /src
 # Installiamo i certificati delle Certification Authority (CA) senza salvare
 # l'indice locale di apk (`--no-cache`) per verificare connessioni TLS durante
 # il download dei moduli Go.
-RUN apk add --no-cache ca-certificates
+RUN apk add --no-cache ca-certificates curl \
 
 # Copiamo prima solo `go.mod` e `go.sum` ed eseguiamo `go mod download`:
 # sfruttiamo la layer cache di Docker così, se cambia solo il codice sorgente
