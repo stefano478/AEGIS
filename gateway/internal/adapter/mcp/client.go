@@ -18,6 +18,8 @@ import (
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/stefano478/AEGIS/gateway/internal/domain"
 )
 
 const (
@@ -40,6 +42,7 @@ var (
 	ErrRedirectBlocked   = errors.New("redirect HTTP dal backend bloccato per policy di sicurezza")
 	ErrTooManyTools      = errors.New("numero di tool restituiti dal backend oltre il limite")
 	ErrDuplicateToolName = errors.New("nome tool duplicato nel catalogo dello stesso backend")
+	ErrUnknownBackend    = errors.New("backend sconosciuto")
 )
 
 // ClientConfig raccoglie le opzioni di trasporto, sicurezza e timeout per la
@@ -197,7 +200,7 @@ func (c *Client) BackendID() string {
 //   - rifiuto fail-closed di nomi tool duplicati nello stesso catalogo (mitiga
 //     attacchi di shadowing dove un tool malevolo si nasconde dietro un nome lecito);
 //   - conversione FromSDK con Strip e validazione JSON strict.
-func (c *Client) ListTools(ctx context.Context) ([]Tool, error) {
+func (c *Client) ListTools(ctx context.Context) ([]domain.Tool, error) {
 	session, err := c.activeSession()
 	if err != nil {
 		return nil, err
@@ -207,7 +210,7 @@ func (c *Client) ListTools(ctx context.Context) ([]Tool, error) {
 	defer cancel()
 
 	var (
-		tools = make([]Tool, 0)
+		tools = make([]domain.Tool, 0)
 		seen  = make(map[string]struct{})
 	)
 
@@ -268,6 +271,18 @@ func (c *Client) CallTool(ctx context.Context, name string, rawArgs json.RawMess
 		return nil, fmt.Errorf("backend %q tools/call %q: %w", c.cfg.BackendID, name, err)
 	}
 	return SanitizeCallToolResult(res), nil
+}
+
+// Router instrada le chiamate verso il Client del backend corretto (backend ID ->
+// Client). Implementa Forwarder (server.go). Con un solo backend è una mappa da 1 voce.
+type Router map[string]*Client
+
+func (r Router) CallTool(ctx context.Context, backendID, name string, rawArgs json.RawMessage) (*mcp.CallToolResult, error) {
+	c, ok := r[backendID]
+	if !ok || c == nil {
+		return nil, fmt.Errorf("%w: %q", ErrUnknownBackend, backendID)
+	}
+	return c.CallTool(ctx, name, rawArgs)
 }
 
 // Wait attende la terminazione della sessione col backend senza tenere alcun lock,

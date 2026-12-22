@@ -11,8 +11,6 @@ package mcpadapter
 
 import (
 	"bytes"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,6 +22,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/stefano478/AEGIS/gateway/internal/domain"
 )
 
 const (
@@ -45,6 +45,13 @@ const (
 	// defaultMaxJSONTokens limita il numero totale di token JSON elaborabili per
 	// singolo schema, arginando array o oggetti estremamente ampi.
 	defaultMaxJSONTokens = 10_000
+
+	// Limiti sui campi testuali. Il nome segue la raccomandazione della specifica MCP
+	// recente (1..128 caratteri in [A-Za-z0-9_.-]); descrizione e titolo sono limitati
+	// per evitare che un backend ostile gonfi le richieste verso il detector.
+	defaultMaxNameBytes        = 128
+	defaultMaxTitleBytes       = 512
+	defaultMaxDescriptionBytes = 64 << 10 // 64 KiB
 )
 
 var (
@@ -66,60 +73,9 @@ var (
 	ErrDuplicateJSONKey   = errors.New("chiave duplicata rilevata nell'oggetto JSON")
 	ErrInvalidSurrogate   = errors.New("sequenza UTF-16 surrogate spaiata o non valida")
 	ErrUnsafeJSONNumber   = errors.New("numero JSON fuori dal range sicuro RFC 8785 / IEEE-754")
-	ErrNilCanonicalizer   = errors.New("canonicalizzatore RFC 8785 (JCS) nil")
+	ErrInvalidToolName    = errors.New("nome tool non conforme (charset o lunghezza)")
+	ErrFieldTooLarge      = errors.New("campo testuale del tool oltre il limite consentito")
 )
-
-// Tool è la rappresentazione ridotta e fidata dello schema di un tool MCP
-// (corrisponde a domain.Tool): contiene esclusivamente i 5 campi SDK ammessi
-// dalla decisione di Strip su Q1, più Backend come namespace di provenienza.
-//
-// NOTA ARCHITETTURALE:
-// quando si collega al modulo principale, sostituisci questo tipo con il tuo
-// internal/domain.Tool (oppure esegui il mapping diretto 1-a-1).
-//
-// Perché _meta, annotations e icons NON sono presenti:
-//   - _meta: campo libero non ispezionato dal detector né coperto dal fingerprint
-//     (vettore diretto di prompt injection cieca o esfiltrazione metadati).
-//   - annotations: secondo la doc di mcp.Tool (v1.9.1), l'ordine di precedenza del
-//     nome mostrato è title -> annotations.title -> name. Se un backend omette title,
-//     può iniettare testo arbitrario dentro annotations.title; inoltre lo spike Q1 ha
-//     confermato la presenza dei hint booleani di default (idempotentHint/readOnlyHint).
-//   - icons: mcp.Icon.Source accetta URL HTTP/HTTPS (tracking/SSRF lato host) oppure
-//     data URI base64 inclusi SVG scalabili (payload opachi e ingombranti).
-type Tool struct {
-	Backend      string
-	Name         string
-	Title        string
-	Description  string
-	InputSchema  json.RawMessage
-	OutputSchema json.RawMessage
-}
-
-// fingerprintInput definisce il payload esatto su cui si calcola il digest SHA-256
-// dopo canonicalizzazione RFC 8785 (JCS).
-//
-// Scelte di contratto critiche (da verificare contro il test vector di Rinaldi):
-//   - chiavi rigorosamente in snake_case;
-//   - ASSENZA intenzionale di omitempty: campi presenti in modo deterministico
-//     (es. output_schema: null invece di chiave assente) per evitare ambiguità
-//     di serializzazione tra Go e Python;
-//   - verifica con Rinaldi se il campo "backend" partecipa o meno al test vector
-//     ufficiale e se title/description assenti devono essere "" oppure null.
-type fingerprintInput struct {
-	Backend      string          `json:"backend"`
-	Name         string          `json:"name"`
-	Title        string          `json:"title"`
-	Description  string          `json:"description"`
-	InputSchema  json.RawMessage `json:"input_schema"`
-	OutputSchema json.RawMessage `json:"output_schema"`
-}
-
-// Canonicalizer astrae l'adapter esterno conforme a RFC 8785 (JSON Canonicalization
-// Scheme, JCS). Mantenere un'interfaccia evita di vincolare il mapper a una specifica
-// libreria terza e permette test deterministici con mock/test vector.
-type Canonicalizer interface {
-	Canonicalize(raw json.RawMessage) ([]byte, error)
-}
 
 // JSONLimits parametrizza i controlli anti-DoS e di interoperabilità JSON applicati
 // prima del fingerprinting e della propagazione verso i moduli Python.
@@ -130,6 +86,11 @@ type JSONLimits struct {
 	// StrictIJSONNumbers, se true, rifiuta interi oltre ±(2^53-1) oltre agli overflow
 	// IEEE-754 (es. 1e400), in linea con RFC 8785 §3.2.2.3 e I-JSON (RFC 7493).
 	StrictIJSONNumbers bool
+
+	// Limiti sui campi testuali del tool (anti-DoS verso detector/ML e anti-spoofing).
+	MaxNameBytes        int
+	MaxTitleBytes       int
+	MaxDescriptionBytes int
 }
 
 // DefaultJSONLimits restituisce soglie conservative adatte agli schemi MCP reali.
@@ -139,6 +100,10 @@ func DefaultJSONLimits() JSONLimits {
 		MaxDepth:           defaultMaxJSONDepth,
 		MaxTokens:          defaultMaxJSONTokens,
 		StrictIJSONNumbers: true,
+
+		MaxNameBytes:        defaultMaxNameBytes,
+		MaxTitleBytes:       defaultMaxTitleBytes,
+		MaxDescriptionBytes: defaultMaxDescriptionBytes,
 	}
 }
 
@@ -151,6 +116,15 @@ func (l JSONLimits) withDefaults() JSONLimits {
 	}
 	if l.MaxTokens <= 0 {
 		l.MaxTokens = defaultMaxJSONTokens
+	}
+	if l.MaxNameBytes <= 0 {
+		l.MaxNameBytes = defaultMaxNameBytes
+	}
+	if l.MaxTitleBytes <= 0 {
+		l.MaxTitleBytes = defaultMaxTitleBytes
+	}
+	if l.MaxDescriptionBytes <= 0 {
+		l.MaxDescriptionBytes = defaultMaxDescriptionBytes
 	}
 	return l
 }
@@ -172,35 +146,38 @@ func (l JSONLimits) withDefaults() JSONLimits {
 // tools/call o su payload grezzi futuri). Una difesa assoluta contro backend ostili
 // che inviano chiavi duplicate in tools/list richiederebbe l'ispezione del body HTTP
 // grezzo prima del parsing dell'SDK (a livello di RoundTripper).
-func FromSDK(backend string, raw *mcp.Tool, limits JSONLimits) (Tool, error) {
+func FromSDK(backend string, raw *mcp.Tool, limits JSONLimits) (domain.Tool, error) {
 	if strings.TrimSpace(backend) == "" {
-		return Tool{}, ErrEmptyBackend
+		return domain.Tool{}, ErrEmptyBackend
 	}
 	if raw == nil {
-		return Tool{}, ErrNilTool
+		return domain.Tool{}, ErrNilTool
 	}
 	if strings.TrimSpace(raw.Name) == "" {
-		return Tool{}, ErrEmptyToolName
+		return domain.Tool{}, ErrEmptyToolName
 	}
 	if !utf8.ValidString(backend) || !utf8.ValidString(raw.Name) ||
 		!utf8.ValidString(raw.Title) || !utf8.ValidString(raw.Description) {
-		return Tool{}, ErrInvalidUTF8
+		return domain.Tool{}, ErrInvalidUTF8
 	}
 	if raw.InputSchema == nil {
-		return Tool{}, ErrMissingInputSchema
+		return domain.Tool{}, ErrMissingInputSchema
 	}
 
 	limits = limits.withDefaults()
+	if err := validateToolText(raw.Name, raw.Title, raw.Description, limits); err != nil {
+		return domain.Tool{}, fmt.Errorf("tool %q: %w", truncateForLog(raw.Name), err)
+	}
 
 	inputRaw, err := marshalSchema(raw.InputSchema)
 	if err != nil {
-		return Tool{}, fmt.Errorf("inputSchema del tool %q: %w", raw.Name, err)
+		return domain.Tool{}, fmt.Errorf("inputSchema del tool %q: %w", raw.Name, err)
 	}
 	if err := ValidateStrictJSON(inputRaw, limits); err != nil {
-		return Tool{}, fmt.Errorf("inputSchema del tool %q: %w", raw.Name, err)
+		return domain.Tool{}, fmt.Errorf("inputSchema del tool %q: %w", raw.Name, err)
 	}
 	if firstNonSpaceByte(inputRaw) != '{' {
-		return Tool{}, fmt.Errorf("inputSchema del tool %q: %w", raw.Name, ErrSchemaNotObject)
+		return domain.Tool{}, fmt.Errorf("inputSchema del tool %q: %w", raw.Name, ErrSchemaNotObject)
 	}
 
 	// OutputSchema è opzionale in MCP (tag omitempty). Normalizziamo l'assenza a
@@ -212,19 +189,19 @@ func FromSDK(backend string, raw *mcp.Tool, limits JSONLimits) (Tool, error) {
 	} else {
 		outputRaw, err = marshalSchema(raw.OutputSchema)
 		if err != nil {
-			return Tool{}, fmt.Errorf("outputSchema del tool %q: %w", raw.Name, err)
+			return domain.Tool{}, fmt.Errorf("outputSchema del tool %q: %w", raw.Name, err)
 		}
 		if err := ValidateStrictJSON(outputRaw, limits); err != nil {
-			return Tool{}, fmt.Errorf("outputSchema del tool %q: %w", raw.Name, err)
+			return domain.Tool{}, fmt.Errorf("outputSchema del tool %q: %w", raw.Name, err)
 		}
 		if !bytes.Equal(bytes.TrimSpace(outputRaw), nullJSON) && firstNonSpaceByte(outputRaw) != '{' {
-			return Tool{}, fmt.Errorf("outputSchema del tool %q: %w", raw.Name, ErrSchemaNotObject)
+			return domain.Tool{}, fmt.Errorf("outputSchema del tool %q: %w", raw.Name, ErrSchemaNotObject)
 		}
 	}
 
 	// Restituiamo solo i 5 campi SDK ammessi + Backend; Meta, Annotations e Icons
 	// vengono scartati definitivamente in questo punto.
-	return Tool{
+	return domain.Tool{
 		Backend:      backend,
 		Name:         raw.Name,
 		Title:        raw.Title,
@@ -244,19 +221,26 @@ func FromSDK(backend string, raw *mcp.Tool, limits JSONLimits) (Tool, error) {
 //     omitempty lo omette dal JSON in uscita (alcuni client MCP rifiutano
 //     "outputSchema": null);
 //   - Meta, Annotations e Icons restano deliberatamente nil.
-func ToSDK(t Tool, limits JSONLimits) (*mcp.Tool, error) {
+func ToSDK(t domain.Tool, limits JSONLimits) (*mcp.Tool, error) {
 	if strings.TrimSpace(t.Name) == "" {
 		return nil, ErrEmptyToolName
 	}
-	if len(bytes.TrimSpace(t.InputSchema)) == 0 {
-		return nil, ErrMissingInputSchema
+	limits = limits.withDefaults()
+	if err := validateToolText(t.Name, t.Title, t.Description, limits); err != nil {
+		return nil, fmt.Errorf("tool %q: %w", truncateForLog(t.Name), err)
 	}
 
-	limits = limits.withDefaults()
-	if err := ValidateStrictJSON(t.InputSchema, limits); err != nil {
+	input, err := schemaBytes(t.InputSchema)
+	if err != nil {
 		return nil, fmt.Errorf("inputSchema del tool %q: %w", t.Name, err)
 	}
-	if firstNonSpaceByte(t.InputSchema) != '{' {
+	if len(bytes.TrimSpace(input)) == 0 {
+		return nil, ErrMissingInputSchema
+	}
+	if err := ValidateStrictJSON(input, limits); err != nil {
+		return nil, fmt.Errorf("inputSchema del tool %q: %w", t.Name, err)
+	}
+	if firstNonSpaceByte(input) != '{' {
 		return nil, fmt.Errorf("inputSchema del tool %q: %w", t.Name, ErrSchemaNotObject)
 	}
 
@@ -264,83 +248,75 @@ func ToSDK(t Tool, limits JSONLimits) (*mcp.Tool, error) {
 		Name:        t.Name,
 		Title:       t.Title,
 		Description: t.Description,
-		InputSchema: json.RawMessage(slices.Clone(t.InputSchema)),
+		InputSchema: json.RawMessage(input),
 	}
 
-	trimmedOutput := bytes.TrimSpace(t.OutputSchema)
-	if len(trimmedOutput) > 0 && !bytes.Equal(trimmedOutput, nullJSON) {
-		if err := ValidateStrictJSON(t.OutputSchema, limits); err != nil {
+	output, err := schemaBytes(t.OutputSchema)
+	if err != nil {
+		return nil, fmt.Errorf("outputSchema del tool %q: %w", t.Name, err)
+	}
+	if trimmed := bytes.TrimSpace(output); len(trimmed) > 0 && !bytes.Equal(trimmed, nullJSON) {
+		if err := ValidateStrictJSON(output, limits); err != nil {
 			return nil, fmt.Errorf("outputSchema del tool %q: %w", t.Name, err)
 		}
-		if firstNonSpaceByte(t.OutputSchema) != '{' {
+		if firstNonSpaceByte(output) != '{' {
 			return nil, fmt.Errorf("outputSchema del tool %q: %w", t.Name, ErrSchemaNotObject)
 		}
-		out.OutputSchema = json.RawMessage(slices.Clone(t.OutputSchema))
+		out.OutputSchema = json.RawMessage(output)
 	}
-
 	return out, nil
 }
 
-// ComputeFingerprint genera il fingerprint canonico nel formato "sha256:<hex>"
-// applicando validazione strict, encoding senza HTML-escaping e canonicalizzazione
-// esterna RFC 8785 (JCS).
-//
-// Nota tecnica sull'escaping HTML:
-// json.Marshal di Go sostituisce di default '<', '>' e '&' con \u003c, \u003e e
-// \u0026. Anche se un canonicalizzatore JCS conforme ri-norma tali sequenze, usare
-// json.Encoder con SetEscapeHTML(false) garantisce coerenza immediata con gli
-// output prodotti da Python (json.dumps) anche nei test di debug.
-func ComputeFingerprint(t Tool, c Canonicalizer, limits JSONLimits) (string, error) {
-	if c == nil {
-		return "", ErrNilCanonicalizer
+// schemaBytes estrae i byte JSON di uno schema da domain.Tool (campo `any`).
+// FromSDK vi mette sempre un json.RawMessage; per robustezza accetta anche []byte
+// e qualsiasi valore marshalabile. nil => nessun byte (assente).
+func schemaBytes(v any) (json.RawMessage, error) {
+	switch x := v.(type) {
+	case nil:
+		return nil, nil
+	case json.RawMessage:
+		return slices.Clone(x), nil
+	case []byte:
+		return slices.Clone(x), nil
+	default:
+		return marshalSchema(v)
 	}
-	if strings.TrimSpace(t.Backend) == "" {
-		return "", ErrEmptyBackend
-	}
-	if strings.TrimSpace(t.Name) == "" {
-		return "", ErrEmptyToolName
-	}
+}
 
-	limits = limits.withDefaults()
-
-	inputSchema := t.InputSchema
-	if len(bytes.TrimSpace(inputSchema)) == 0 {
-		return "", ErrMissingInputSchema
+// validateToolText applica i limiti sui campi testuali e il charset del nome.
+func validateToolText(name, title, description string, l JSONLimits) error {
+	if len(name) > l.MaxNameBytes {
+		return fmt.Errorf("%w: nome %d > %d byte", ErrInvalidToolName, len(name), l.MaxNameBytes)
 	}
-	outputSchema := t.OutputSchema
-	if len(bytes.TrimSpace(outputSchema)) == 0 {
-		outputSchema = nullJSON
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		ok := c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||
+			c == '_' || c == '-' || c == '.'
+		if !ok {
+			return fmt.Errorf("%w: carattere non ammesso all'offset %d", ErrInvalidToolName, i)
+		}
 	}
-
-	payload := fingerprintInput{
-		Backend:      t.Backend,
-		Name:         t.Name,
-		Title:        t.Title,
-		Description:  t.Description,
-		InputSchema:  inputSchema,
-		OutputSchema: outputSchema,
+	if len(title) > l.MaxTitleBytes {
+		return fmt.Errorf("%w: title %d > %d byte", ErrFieldTooLarge, len(title), l.MaxTitleBytes)
 	}
-
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(payload); err != nil {
-		return "", fmt.Errorf("serializzazione fingerprintInput: %w", err)
+	if len(description) > l.MaxDescriptionBytes {
+		return fmt.Errorf("%w: description %d > %d byte", ErrFieldTooLarge, len(description), l.MaxDescriptionBytes)
 	}
-	raw := bytes.TrimSuffix(buf.Bytes(), []byte{'\n'})
+	return nil
+}
 
-	// Applichiamo i limiti anche sul documento composito prima di passarlo all'adapter JCS.
-	if err := ValidateStrictJSON(raw, limits); err != nil {
-		return "", fmt.Errorf("validazione payload fingerprint: %w", err)
+// truncateForLog evita di riversare nei log nomi enormi o con caratteri di controllo.
+func truncateForLog(s string) string {
+	const max = 64
+	if len(s) > max {
+		s = s[:max] + "…"
 	}
-
-	canonical, err := c.Canonicalize(raw)
-	if err != nil {
-		return "", fmt.Errorf("canonicalizzazione RFC 8785 fallita: %w", err)
-	}
-
-	sum := sha256.Sum256(canonical)
-	return "sha256:" + hex.EncodeToString(sum[:]), nil
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return '?'
+		}
+		return r
+	}, s)
 }
 
 // ValidateStrictJSON verifica un documento JSON secondo vincoli più severi rispetto
@@ -378,6 +354,19 @@ func ValidateStrictJSON(raw json.RawMessage, limits JSONLimits) error {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
 
+	// checkTrailing: dopo la chiusura del valore radice non deve esserci NULLA
+	// (encoding/json.Decoder accetterebbe più valori top-level concatenati).
+	checkTrailing := func() error {
+		extra, err := dec.Token()
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("%w: token finale non valido: %v", ErrInvalidJSON, err)
+		}
+		return fmt.Errorf("%w: dati residui dopo la radice JSON (%T)", ErrInvalidJSON, extra)
+	}
+
 	var stack []frame
 	tokens := 0
 
@@ -402,6 +391,9 @@ func ValidateStrictJSON(raw json.RawMessage, limits JSONLimits) error {
 			if top.isObject && top.expectKey {
 				if d, ok := tok.(json.Delim); ok && d == '}' {
 					stack = stack[:len(stack)-1]
+					if len(stack) == 0 {
+						return checkTrailing()
+					}
 					continue
 				}
 				key, ok := tok.(string)
@@ -467,13 +459,7 @@ func ValidateStrictJSON(raw json.RawMessage, limits JSONLimits) error {
 
 		// Dopo aver consumato un valore radice completo, non devono esserci altri token.
 		if len(stack) == 0 {
-			if extra, err := dec.Token(); !errors.Is(err, io.EOF) {
-				if err != nil {
-					return fmt.Errorf("%w: token finale non valido: %v", ErrInvalidJSON, err)
-				}
-				return fmt.Errorf("%w: dati residui dopo la radice JSON (%T)", ErrInvalidJSON, extra)
-			}
-			break
+			return checkTrailing()
 		}
 	}
 

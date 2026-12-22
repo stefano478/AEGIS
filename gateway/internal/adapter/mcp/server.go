@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/stefano478/AEGIS/gateway/internal/domain"
 )
 
 const (
@@ -40,20 +42,31 @@ type RequestMeta struct {
 	ClientVersion   string
 }
 
-// ToolService è la porta (Clean Architecture) verso i use case del gateway.
-// Mantenere l'orchestrazione dietro questa interfaccia garantisce che server.go
-// non acceda direttamente ai backend né ai client Python di detection/policy.
+// ToolService è la porta (Clean Architecture) verso i use case del gateway
+// (implementata da mediation.Service o da un suo wrapper). Usa SOLO tipi di dominio:
+// i tipi dell'SDK MCP restano confinati in questo package.
+//
+// Il Flusso B è diviso in due: il core DECIDE (AuthorizeCall), l'adapter ESEGUE
+// (Forwarder). Così il risultato opaco di tools/call non attraversa mai il core e il
+// core non dipende da mcp.CallToolResult.
 type ToolService interface {
 	// ListApprovedTools esegue il Flusso A: discovery dai backend, validazione,
 	// fingerprinting, scansione detection, decisione OPA/Rego e audit.
 	// Deve essere fail-closed: in caso di errore non restituisce cataloghi parziali.
-	ListApprovedTools(ctx context.Context, meta RequestMeta) ([]Tool, error)
+	ListApprovedTools(ctx context.Context, meta RequestMeta) ([]domain.Tool, error)
 
-	// InvokeApprovedTool esegue il Flusso B: verifica autoritativa corrente sul tool
-	// richiesto (inclusi eventuali cambi stato/quarantena successivi a tools/list),
-	// audit della richiesta, routing verso il backend corretto ed esecuzione.
-	// Riceve gli argomenti grezzi (json.RawMessage) per evitare coercion premature.
-	InvokeApprovedTool(ctx context.Context, meta RequestMeta, name string, rawArgs json.RawMessage) (*mcp.CallToolResult, error)
+	// AuthorizeCall esegue la parte decisionale del Flusso B: il tool richiesto deve
+	// essere nel Registry con il fingerprint approvato e quello corrente deve
+	// coincidere (rug pull => ErrToolBlocked). Audit della richiesta incluso.
+	// Restituisce il tool approvato (con Backend) da usare per l'instradamento.
+	// Errori di sicurezza: avvolgere ErrToolBlocked. Fail-closed su ogni altro errore.
+	AuthorizeCall(ctx context.Context, meta RequestMeta, name string) (domain.Tool, error)
+}
+
+// Forwarder esegue la chiamata già autorizzata verso il backend indicato.
+// Implementato da Router (client.go). Gli argomenti restano byte JSON grezzi.
+type Forwarder interface {
+	CallTool(ctx context.Context, backendID, name string, rawArgs json.RawMessage) (*mcp.CallToolResult, error)
 }
 
 // ServerConfig definisce le opzioni del proxy MCP e dell'endpoint HTTP /mcp.
@@ -139,6 +152,7 @@ func DefaultServerConfig() ServerConfig {
 // Streamable pronto da montare su /mcp.
 type Server struct {
 	svc         ToolService
+	fwd         Forwarder
 	cfg         ServerConfig
 	logger      *slog.Logger
 	mcpServer   *mcp.Server
@@ -147,9 +161,12 @@ type Server struct {
 
 // NewServer valida la configurazione, crea il proxy MCP vuoto con capability "tools"
 // esplicita (Q5b), installa il receiving middleware (Q3/Q4) e prepara l'handler HTTP (Q6).
-func NewServer(svc ToolService, cfg ServerConfig) (*Server, error) {
+func NewServer(svc ToolService, fwd Forwarder, cfg ServerConfig) (*Server, error) {
 	if svc == nil {
 		return nil, errors.New("ToolService nil")
+	}
+	if fwd == nil {
+		return nil, errors.New("Forwarder nil")
 	}
 	cfg, err := validateAndNormalizeServerConfig(cfg)
 	if err != nil {
@@ -190,6 +207,7 @@ func NewServer(svc ToolService, cfg ServerConfig) (*Server, error) {
 
 	s := &Server{
 		svc:       svc,
+		fwd:       fwd,
 		cfg:       cfg,
 		logger:    logger,
 		mcpServer: mcpSrv,
@@ -340,42 +358,44 @@ func (s *Server) handleCallTool(ctx context.Context, req mcp.Request) (mcp.Resul
 		return nil, errors.New("nome tool mancante in tools/call")
 	}
 
-	meta := RequestMeta{
-		RequestID:       fmt.Sprint(callReq.GetID()),
-		ProtocolVersion: callReq.ProtocolVersion(),
-	}
-	if info := callReq.ClientInfo(); info != nil {
-		meta.ClientName = info.Name
-		meta.ClientVersion = info.Version
-	}
+	meta := extractRequestMeta(req)
+	meta.RequestID = fmt.Sprint(callReq.GetID())
 
-	// Difesa minima sulla superficie: Meta, InputResponses e RequestState presenti
-	// su CallToolParamsRaw non vengono inoltrati nell'MVP finché non esplicitamente
-	// progettati e validati dal policy engine.
-	res, err := s.svc.InvokeApprovedTool(ctx, meta, name, callReq.Params.Arguments)
+	// 1) Il core decide (registry + fingerprint corrente + audit).
+	tool, err := s.svc.AuthorizeCall(ctx, meta, name)
 	if err != nil {
 		if errors.Is(err, ErrToolBlocked) {
 			s.logger.WarnContext(ctx, "tools/call bloccata dal gateway",
-				"tool", name,
+				"tool", truncateForLog(name),
 				"request_id", meta.RequestID,
 				"protocol_version", meta.ProtocolVersion,
 				"err", err,
 			)
 			// Comportamento Q4 confermato (errore di protocollo JSON-RPC).
-			// Alternativa LLM-friendly: restituire un CallToolResult con IsError: true
-			// dopo aver confermato il campo via `go doc mcp.CallToolResult`.
-			return nil, fmt.Errorf("tool %q bloccato dal gateway", name)
+			// Alternativa LLM-friendly: CallToolResult con IsError: true.
+			return nil, fmt.Errorf("tool %q bloccato dal gateway", truncateForLog(name))
 		}
-
-		s.logger.ErrorContext(ctx, "tools/call fallita",
-			"tool", name,
+		s.logger.ErrorContext(ctx, "autorizzazione tools/call fallita",
+			"tool", truncateForLog(name),
 			"request_id", meta.RequestID,
-			"protocol_version", meta.ProtocolVersion,
 			"err", err,
 		)
 		return nil, errors.New("esecuzione del tool non riuscita")
 	}
 
+	// 2) L'adapter esegue. Si usa il nome e il backend del tool APPROVATO, non quelli
+	// della richiesta. Meta, InputResponses e RequestState di CallToolParamsRaw non
+	// vengono inoltrati nell'MVP.
+	res, err := s.fwd.CallTool(ctx, tool.Backend, tool.Name, callReq.Params.Arguments)
+	if err != nil {
+		s.logger.ErrorContext(ctx, "tools/call verso il backend fallita",
+			"tool", truncateForLog(tool.Name),
+			"backend", tool.Backend,
+			"request_id", meta.RequestID,
+			"err", err,
+		)
+		return nil, errors.New("esecuzione del tool non riuscita")
+	}
 	if res == nil {
 		// Rispetta l'invariante di mcp.MethodHandler: mai (nil, nil) per un metodo.
 		return nil, errors.New("risposta tool vuota dal backend")
