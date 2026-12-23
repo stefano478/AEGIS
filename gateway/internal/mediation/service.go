@@ -37,8 +37,8 @@ type Deps struct {
 }
 
 // Service orchestra la mediazione completa di AEGIS:
-//   - Flusso A (DiscoverTools): discovery, deduplicazione, classificazione parallela,
-//     policy OPA/Rego, audit e sostituzione atomica del Registry;
+//   - Flusso A (DiscoverTools): discovery, esclusione collisioni, classificazione
+//     parallela, policy OPA/Rego, audit e sostituzione atomica del Registry;
 //   - Flusso B (AuthorizeCall / RecordCallOutcome): verifica sul Registry, re-fetch
 //     live, rilevamento rug pull tramite fingerprint, revoca immediata e audit.
 type Service struct {
@@ -98,8 +98,10 @@ func New(
 
 // DiscoverTools implementa il Flusso A:
 //  1. acquisisce discoverMu e cattura baseEpoch PRIMA di interrogare il backend;
-//  2. scarica il catalogo corrente e rifiuta eventuali nomi tool duplicati;
-//  3. valuta i tool in parallelo (fork-join limitato da un semaforo di capacità maxConcurrency);
+//  2. scarica il catalogo corrente, esclude eventuali nomi duplicati (scrivendo un
+//     evento discovery_denied con ReasonDuplicateLive per ognuno) e prosegue con gli altri;
+//  3. valuta i tool univoci in parallelo (fork-join limitato da un semaforo di
+//     capacità maxConcurrency);
 //  4. se ctx è stato annullato, abortisce senza toccare il Registry;
 //  5. sostituisce in blocco il Registry tramite Replace(approved, baseEpoch): se nel
 //     frattempo è avvenuta una revoca (rug pull in Flusso B), Replace restituisce false
@@ -120,25 +122,45 @@ func (s *Service) DiscoverTools(ctx context.Context) ([]domain.Tool, error) {
 	if err != nil {
 		return nil, fmt.Errorf("discovery: %w", err) // nessuna lista parziale
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("discovery canceled: %w", err)
+	}
 
-	// Difesa in profondità: rifiuta nomi duplicati anche se arrivano da un Backend
-	// diverso da mcpadapter.Client (mitiga shadowing nel Registry e in exposed).
-	seen := make(map[string]struct{}, len(tools))
+	// Difesa in profondità: esclude solo i tool in collisione così che un backend
+	// malevolo non possa oscurare il resto del catalogo.
+	counts := make(map[string]int, len(tools))
 	for _, t := range tools {
-		if _, dup := seen[t.Name]; dup {
-			return nil, fmt.Errorf("discovery: %w: %q", ErrDuplicateLive, t.Name)
+		counts[t.Name]++
+	}
+	unique := make([]domain.Tool, 0, len(tools))
+	for _, t := range tools {
+		if counts[t.Name] > 1 {
+			fp, fpErr := t.Fingerprint()
+			if fpErr != nil {
+				fp = ""
+			}
+			cause := fmt.Errorf("%w: %d occurrences", ErrDuplicateLive, counts[t.Name])
+			s.Log.Warn("tool denied",
+				"tool", t.Name,
+				"backend", t.Backend,
+				"reason", ReasonDuplicateLive,
+				"occurrences", counts[t.Name],
+				"error", cause,
+			)
+			s.recordDiscoveryDenied(ctx, t, "", "", fp, nil, ReasonDuplicateLive, cause)
+			continue
 		}
-		seen[t.Name] = struct{}{}
+		unique = append(unique, t)
 	}
 
 	// Semaforo contatore (struct{} occupa 0 byte) per limitare la concorrenza
 	// verso il detector ML e il policy engine.
 	sem := make(chan struct{}, s.maxConcurrency)
-	results := make([]evalResult, len(tools))
+	results := make([]evalResult, len(unique))
 
 	var wg sync.WaitGroup
 loop:
-	for i, t := range tools {
+	for i, t := range unique {
 		if ctx.Err() != nil {
 			break loop
 		}
@@ -165,9 +187,9 @@ loop:
 		return nil, fmt.Errorf("discovery canceled: %w", err)
 	}
 
-	// Preallocazione con capacità massima nota (al più tutti i tool scoperti).
-	approved := make(map[string]RegistryEntry, len(tools))
-	exposed := make([]domain.Tool, 0, len(tools))
+	// Preallocazione con capacità massima nota (al più tutti i tool univoci).
+	approved := make(map[string]RegistryEntry, len(unique))
+	exposed := make([]domain.Tool, 0, len(unique))
 
 	for _, r := range results {
 		if !r.decision.Exposable() {
