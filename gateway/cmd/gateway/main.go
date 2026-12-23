@@ -1,7 +1,460 @@
 package main
 
-import "log/slog"
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	auditadapter "github.com/stefano478/AEGIS/gateway/internal/adapter/audit"
+	cacheadapter "github.com/stefano478/AEGIS/gateway/internal/adapter/cache"
+	detectoradapter "github.com/stefano478/AEGIS/gateway/internal/adapter/detector"
+	mcpadapter "github.com/stefano478/AEGIS/gateway/internal/adapter/mcp"
+	policyadapter "github.com/stefano478/AEGIS/gateway/internal/adapter/policy"
+	"github.com/stefano478/AEGIS/gateway/internal/domain"
+	"github.com/stefano478/AEGIS/gateway/internal/mediation"
+)
+
+type config struct {
+	ListenAddr string
+	LogLevel   slog.Level
+
+	BackendID            string
+	BackendURL           string
+	MaxTools             int
+	DisableStandaloneSSE bool
+	ListTimeout          time.Duration
+	CallTimeout          time.Duration
+
+	DetectorURL            string
+	DetectorStartupTimeout time.Duration
+	PolicyURL              string
+	ExpectedPolicyID       string
+	ExpectedPolicyVersion  string
+
+	AuditPath string
+	AuditSync bool
+
+	CacheMaxEntries int
+	CacheTTL        time.Duration
+
+	DetectTimeout  time.Duration
+	PolicyTimeout  time.Duration
+	VerifyTimeout  time.Duration
+	MaxConcurrency int
+
+	Stateless                  bool
+	JSONResponse               bool
+	SessionTimeout             time.Duration
+	MaxRequestBodyBytes        int64
+	DisableLocalhostProtection bool
+	CrossOriginProtection      bool
+	ShutdownTimeout            time.Duration
+}
+
+// refreshingBridge aggiorna la detector_version prima di ogni discovery così da
+// non servire verdetti vecchi dalla cache LRU dopo un riavvio del Detection.
+// L'embedding di *mediationBridge promuove AuthorizeCall e RecordCallOutcome.
+type refreshingBridge struct {
+	*mediationBridge
+	detector       *detectoradapter.Client
+	refreshTimeout time.Duration
+	log            *slog.Logger
+}
+
+var (
+	_ mcpadapter.ToolService         = (*refreshingBridge)(nil)
+	_ mcpadapter.CallOutcomeRecorder = (*refreshingBridge)(nil)
+)
+
+func (b *refreshingBridge) ListApprovedTools(ctx context.Context, meta mcpadapter.RequestMeta) ([]domain.Tool, error) {
+	rctx, cancel := context.WithTimeout(ctx, b.refreshTimeout)
+	err := b.detector.Refresh(rctx)
+	cancel()
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		// Log e proseguimento: eventuali miss verso il detector falliranno in UNKNOWN.
+		// Per fail-closed anche con cache calda quando /v1/version è irraggiungibile:
+		// return nil, fmt.Errorf("refresh detector version: %w", err)
+		b.log.WarnContext(ctx, "detector version refresh failed before discovery", "err", err)
+	}
+	return b.mediationBridge.ListApprovedTools(ctx, meta)
+}
 
 func main() {
-	slog.Info("gateway avviato")
+	if err := run(); err != nil {
+		slog.New(slog.NewJSONHandler(os.Stderr, nil)).Error("gateway stopped with error", "err", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
+	cfg, err := loadConfig()
+	if err != nil {
+		return fmt.Errorf("config: %w", err)
+	}
+
+	logger := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{
+		Level: cfg.LogLevel,
+	}))
+	slog.SetDefault(logger)
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	// 1) Audit sink aperto per primo => chiuso per ultimo (LIFO), così gli ultimi
+	// eventi call_denied/call_outcome durante lo shutdown non vanno persi.
+	auditSink, err := auditadapter.OpenJSONL(cfg.AuditPath, cfg.AuditSync)
+	if err != nil {
+		return fmt.Errorf("open audit sink: %w", err)
+	}
+	defer func() {
+		if closeErr := auditSink.Close(); closeErr != nil {
+			logger.Warn("audit sink close failed", "err", closeErr)
+		}
+	}()
+
+	// 2) Policy adapter (validazione locale immediata; nessuna chiamata all'avvio).
+	policyClient, err := policyadapter.New(policyadapter.Config{
+		BaseURL:               cfg.PolicyURL,
+		ExpectedPolicyID:      cfg.ExpectedPolicyID,
+		ExpectedPolicyVersion: cfg.ExpectedPolicyVersion,
+		MaxIdleConnsPerHost:   cfg.MaxConcurrency,
+	})
+	if err != nil {
+		return fmt.Errorf("init policy adapter: %w", err)
+	}
+
+	// 3) Detector adapter: contatta /v1/version con retry fino a DetectorStartupTimeout.
+	detectorClient, err := detectoradapter.New(ctx, detectoradapter.Config{
+		BaseURL:             cfg.DetectorURL,
+		StartupTimeout:      cfg.DetectorStartupTimeout,
+		MaxIdleConnsPerHost: cfg.MaxConcurrency,
+	}, logger)
+	if err != nil {
+		return fmt.Errorf("init detector adapter: %w", err)
+	}
+
+	// 4) Backend MCP client con context dedicato: resta vivo durante il graceful
+	// shutdown HTTP, ma un segnale durante Connect abortisce subito il tentativo.
+	backendCtx, backendCancel := context.WithCancel(context.Background())
+	defer backendCancel()
+
+	backendCfg := mcpadapter.DefaultClientConfig(cfg.BackendID, cfg.BackendURL)
+	backendCfg.MaxTools = cfg.MaxTools
+	backendCfg.DisableStandaloneSSE = cfg.DisableStandaloneSSE
+	backendCfg.ListTimeout = cfg.ListTimeout
+	backendCfg.CallTimeout = cfg.CallTimeout
+	backendCfg.Logger = logger
+
+	stopCancelConnect := context.AfterFunc(ctx, backendCancel)
+	backendClient, err := mcpadapter.Connect(backendCtx, backendCfg)
+	stopCancelConnect()
+	if err != nil {
+		return fmt.Errorf("connect backend MCP: %w", err)
+	}
+
+	var (
+		backendDown  atomic.Bool
+		shuttingDown atomic.Bool
+	)
+	waitDone := make(chan struct{})
+	go func() {
+		defer close(waitDone)
+		waitErr := backendClient.Wait()
+		if shuttingDown.Load() {
+			return
+		}
+		backendDown.Store(true)
+		logger.Error("backend MCP session terminated unexpectedly",
+			"backend", backendClient.BackendID(),
+			"err", waitErr,
+		)
+	}()
+	defer func() {
+		shuttingDown.Store(true)
+		if closeErr := backendClient.Close(); closeErr != nil {
+			logger.Warn("backend client close failed", "backend", backendClient.BackendID(), "err", closeErr)
+		}
+		backendCancel()
+		<-waitDone
+	}()
+
+	// 5) Cache LRU in-memory (soddisfa direttamente mediation.Cache) e core di mediazione.
+	verdictCache := cacheadapter.New(cfg.CacheMaxEntries, cfg.CacheTTL)
+	registry := mediation.NewRegistry()
+
+	svc, err := mediation.New(mediation.Deps{
+		Backend:  backendClient,
+		Detector: detectorClient,
+		Policy:   policyClient,
+		Cache:    verdictCache,
+		Audit:    auditSink,
+		Registry: registry,
+		Log:      logger,
+	}, cfg.DetectTimeout, cfg.PolicyTimeout, cfg.VerifyTimeout, cfg.MaxConcurrency)
+	if err != nil {
+		return fmt.Errorf("init mediation service: %w", err)
+	}
+
+	// 6) Server MCP proxy + endpoint HTTP (/health e /mcp).
+	router := mcpadapter.Router{
+		backendClient.BackendID(): backendClient,
+	}
+	bridge := &refreshingBridge{
+		mediationBridge: &mediationBridge{svc: svc},
+		detector:        detectorClient,
+		refreshTimeout:  cfg.DetectTimeout,
+		log:             logger,
+	}
+
+	srvCfg := mcpadapter.DefaultServerConfig()
+	srvCfg.Stateless = cfg.Stateless
+	srvCfg.JSONResponse = cfg.JSONResponse
+	srvCfg.SessionTimeout = cfg.SessionTimeout
+	srvCfg.MaxRequestBodyBytes = cfg.MaxRequestBodyBytes
+	srvCfg.DisableLocalhostProtection = cfg.DisableLocalhostProtection
+	srvCfg.EnableCrossOriginProtection = cfg.CrossOriginProtection
+	srvCfg.PropagateRequestCancellation = true
+	srvCfg.Logger = logger
+	srvCfg.HealthCheck = func(context.Context) error {
+		if backendDown.Load() {
+			return errors.New("backend MCP disconnected")
+		}
+		return nil
+	}
+
+	mcpSrv, err := mcpadapter.NewServer(bridge, router, srvCfg)
+	if err != nil {
+		return fmt.Errorf("init MCP server: %w", err)
+	}
+	httpSrv := mcpSrv.NewHTTPServer(cfg.ListenAddr)
+
+	ln, err := net.Listen("tcp", cfg.ListenAddr)
+	if err != nil {
+		return fmt.Errorf("listen on %s: %w", cfg.ListenAddr, err)
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		if serveErr := httpSrv.Serve(ln); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+			errCh <- serveErr
+		}
+	}()
+
+	logger.Info("AEGIS gateway started",
+		"listen", ln.Addr().String(),
+		"backend", cfg.BackendID,
+		"backend_url", cfg.BackendURL,
+		"detector_url", cfg.DetectorURL,
+		"detector_version", detectorClient.Version(),
+		"policy_url", cfg.PolicyURL,
+		"audit_path", cfg.AuditPath,
+		"cache_max_entries", cfg.CacheMaxEntries,
+		"cache_ttl", cfg.CacheTTL.String(),
+		"stateless", cfg.Stateless,
+		"json_response", cfg.JSONResponse,
+	)
+
+	select {
+	case serveErr := <-errCh:
+		return fmt.Errorf("http server: %w", serveErr)
+	case <-ctx.Done():
+		logger.Info("shutdown signal received", "reason", ctx.Err())
+	}
+
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
+	defer shutdownCancel()
+	if err := httpSrv.Shutdown(shutdownCtx); err != nil {
+		logger.Warn("graceful shutdown timed out; forcing close", "err", err)
+		if closeErr := httpSrv.Close(); closeErr != nil {
+			return fmt.Errorf("http shutdown: %w (force close: %v)", err, closeErr)
+		}
+	}
+
+	logger.Info("AEGIS gateway stopped cleanly")
+	return nil
+}
+
+func loadConfig() (config, error) {
+	var err error
+	cfg := config{
+		ListenAddr: envString("AEGIS_LISTEN_ADDR", "127.0.0.1:8080"),
+		BackendID:  envString("AEGIS_BACKEND_ID", "backend"),
+		BackendURL: strings.TrimSpace(os.Getenv("AEGIS_BACKEND_URL")),
+
+		DetectorURL:           envString("AEGIS_DETECTOR_URL", "http://127.0.0.1:8000"),
+		PolicyURL:             envString("AEGIS_POLICY_URL", "http://127.0.0.1:8001"),
+		ExpectedPolicyID:      strings.TrimSpace(os.Getenv("AEGIS_EXPECTED_POLICY_ID")),
+		ExpectedPolicyVersion: strings.TrimSpace(os.Getenv("AEGIS_EXPECTED_POLICY_VERSION")),
+
+		AuditPath: envString("AEGIS_AUDIT_PATH", "./data/audit.jsonl"),
+	}
+
+	if cfg.BackendURL == "" {
+		return config{}, errors.New("AEGIS_BACKEND_URL is required")
+	}
+	if cfg.LogLevel, err = envLogLevel("AEGIS_LOG_LEVEL", slog.LevelInfo); err != nil {
+		return config{}, err
+	}
+	if cfg.MaxTools, err = envInt("AEGIS_MAX_TOOLS", 1000); err != nil {
+		return config{}, err
+	}
+	if cfg.DisableStandaloneSSE, err = envBool("AEGIS_DISABLE_STANDALONE_SSE", false); err != nil {
+		return config{}, err
+	}
+	if cfg.ListTimeout, err = envDuration("AEGIS_LIST_TIMEOUT", 10*time.Second); err != nil {
+		return config{}, err
+	}
+	if cfg.CallTimeout, err = envDuration("AEGIS_CALL_TIMEOUT", 30*time.Second); err != nil {
+		return config{}, err
+	}
+	if cfg.DetectorStartupTimeout, err = envDuration("AEGIS_DETECTOR_STARTUP_TIMEOUT", 30*time.Second); err != nil {
+		return config{}, err
+	}
+	if cfg.AuditSync, err = envBool("AEGIS_AUDIT_SYNC", true); err != nil {
+		return config{}, err
+	}
+	if cfg.CacheMaxEntries, err = envInt("AEGIS_CACHE_MAX_ENTRIES", 1024); err != nil {
+		return config{}, err
+	}
+	if cfg.CacheTTL, err = envDuration("AEGIS_CACHE_TTL", 10*time.Minute); err != nil {
+		return config{}, err
+	}
+	if cfg.DetectTimeout, err = envDuration("AEGIS_DETECT_TIMEOUT", 2*time.Second); err != nil {
+		return config{}, err
+	}
+	if cfg.PolicyTimeout, err = envDuration("AEGIS_POLICY_TIMEOUT", 3*time.Second); err != nil {
+		return config{}, err
+	}
+	if cfg.VerifyTimeout, err = envDuration("AEGIS_VERIFY_TIMEOUT", 5*time.Second); err != nil {
+		return config{}, err
+	}
+	if cfg.MaxConcurrency, err = envInt("AEGIS_MAX_CONCURRENCY", 4); err != nil {
+		return config{}, err
+	}
+	if cfg.Stateless, err = envBool("AEGIS_STATELESS", false); err != nil {
+		return config{}, err
+	}
+	if cfg.JSONResponse, err = envBool("AEGIS_JSON_RESPONSE", false); err != nil {
+		return config{}, err
+	}
+	if cfg.SessionTimeout, err = envDuration("AEGIS_SESSION_TIMEOUT", 15*time.Minute); err != nil {
+		return config{}, err
+	}
+	if cfg.MaxRequestBodyBytes, err = envInt64("AEGIS_MAX_REQUEST_BODY_BYTES", 1<<20); err != nil {
+		return config{}, err
+	}
+	if cfg.DisableLocalhostProtection, err = envBool("AEGIS_DISABLE_LOCALHOST_PROTECTION", false); err != nil {
+		return config{}, err
+	}
+	if cfg.CrossOriginProtection, err = envBool("AEGIS_CROSS_ORIGIN_PROTECTION", false); err != nil {
+		return config{}, err
+	}
+	if cfg.ShutdownTimeout, err = envDuration("AEGIS_SHUTDOWN_TIMEOUT", 10*time.Second); err != nil {
+		return config{}, err
+	}
+
+	if cfg.DetectTimeout <= 0 || cfg.PolicyTimeout <= 0 || cfg.VerifyTimeout <= 0 ||
+		cfg.ListTimeout <= 0 || cfg.CallTimeout <= 0 || cfg.ShutdownTimeout <= 0 ||
+		cfg.DetectorStartupTimeout <= 0 {
+		return config{}, errors.New("all timeouts must be positive")
+	}
+	if cfg.MaxConcurrency <= 0 || cfg.MaxTools <= 0 || cfg.MaxRequestBodyBytes <= 0 || cfg.CacheMaxEntries <= 0 {
+		return config{}, errors.New("AEGIS_MAX_CONCURRENCY, AEGIS_MAX_TOOLS, AEGIS_MAX_REQUEST_BODY_BYTES and AEGIS_CACHE_MAX_ENTRIES must be positive")
+	}
+	if cfg.CacheTTL < 0 {
+		return config{}, errors.New("AEGIS_CACHE_TTL cannot be negative")
+	}
+	if !cfg.Stateless && cfg.SessionTimeout <= 0 {
+		return config{}, errors.New("AEGIS_SESSION_TIMEOUT must be positive in stateful mode")
+	}
+
+	return cfg, nil
+}
+
+func envString(key, fallback string) string {
+	v, ok := os.LookupEnv(key)
+	if !ok || strings.TrimSpace(v) == "" {
+		return fallback
+	}
+	return strings.TrimSpace(v)
+}
+
+func envBool(key string, fallback bool) (bool, error) {
+	v, ok := os.LookupEnv(key)
+	if !ok || strings.TrimSpace(v) == "" {
+		return fallback, nil
+	}
+	parsed, err := strconv.ParseBool(strings.TrimSpace(v))
+	if err != nil {
+		return false, fmt.Errorf("%s=%q: %w", key, v, err)
+	}
+	return parsed, nil
+}
+
+func envInt(key string, fallback int) (int, error) {
+	v, ok := os.LookupEnv(key)
+	if !ok || strings.TrimSpace(v) == "" {
+		return fallback, nil
+	}
+	parsed, err := strconv.Atoi(strings.TrimSpace(v))
+	if err != nil {
+		return 0, fmt.Errorf("%s=%q: %w", key, v, err)
+	}
+	return parsed, nil
+}
+
+func envInt64(key string, fallback int64) (int64, error) {
+	v, ok := os.LookupEnv(key)
+	if !ok || strings.TrimSpace(v) == "" {
+		return fallback, nil
+	}
+	parsed, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("%s=%q: %w", key, v, err)
+	}
+	return parsed, nil
+}
+
+func envDuration(key string, fallback time.Duration) (time.Duration, error) {
+	v, ok := os.LookupEnv(key)
+	if !ok || strings.TrimSpace(v) == "" {
+		return fallback, nil
+	}
+	parsed, err := time.ParseDuration(strings.TrimSpace(v))
+	if err != nil {
+		return 0, fmt.Errorf("%s=%q: %w", key, v, err)
+	}
+	return parsed, nil
+}
+
+func envLogLevel(key string, fallback slog.Level) (slog.Level, error) {
+	v, ok := os.LookupEnv(key)
+	if !ok || strings.TrimSpace(v) == "" {
+		return fallback, nil
+	}
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "debug":
+		return slog.LevelDebug, nil
+	case "info":
+		return slog.LevelInfo, nil
+	case "warn":
+		return slog.LevelWarn, nil
+	case "error":
+		return slog.LevelError, nil
+	default:
+		return 0, fmt.Errorf("%s=%q: expected debug|info|warn|error", key, v)
+	}
 }

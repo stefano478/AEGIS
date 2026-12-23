@@ -1,7 +1,10 @@
 package mcpadapter
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,43 +27,72 @@ const (
 	defaultReadHeaderTimeout   = 5 * time.Second
 	defaultIdleTimeout         = 60 * time.Second
 	defaultJSONWriteTimeout    = 60 * time.Second
+
+	// Reason code dell'esito post-inoltro passati a CallOutcomeRecorder.
+	// Rispecchiano le costanti Reason* di internal/mediation/ports.go senza
+	// introdurre un import diretto da mcpadapter verso mediation (Clean Architecture).
+	outcomeExecutedOK   = "executed_ok"
+	outcomeToolIsError  = "tool_returned_error"
+	outcomeForwardError = "forward_error"
+	outcomeEmptyResult  = "empty_backend_result"
+	outcomeNeedsInput   = "needs_input_unsupported"
 )
 
-// ErrToolBlocked è il sentinel error che lo strato applicativo (use case / policy)
-// deve restituire o avvolgere con %w quando un tool viene negato da allowlist,
-// quarantena o policy OPA/Rego. Permette al server di distinguere un blocco di
-// sicurezza da un errore infrastrutturale interno senza esporre dettagli interni.
-var ErrToolBlocked = errors.New("tool bloccato dalla policy di sicurezza")
+var (
+	// ErrToolBlocked è il sentinel error che il bridge/use case restituisce (o
+	// avvolge con %w) quando un tool viene negato da allowlist, quarantena,
+	// rug pull o policy OPA/Rego. Permette al server di distinguere un blocco di
+	// sicurezza da un errore infrastrutturale senza esporre dettagli interni.
+	ErrToolBlocked = errors.New("tool bloccato dalla policy di sicurezza")
 
-// RequestMeta raccoglie metadati di trasporto utili per audit e osservabilità.
-// ATTENZIONE: ClientName e ClientVersion provengono dall'handshake autodichiarato
-// dall'host MCP e NON costituiscono in alcun modo un'identità autenticata.
+	// ErrInvalidArguments identifica argomenti di tools/call che violano la
+	// validazione JSON strict o non sono un oggetto JSON (es. array, stringa, null).
+	ErrInvalidArguments = errors.New("argomenti tools/call non validi")
+)
+
+// RequestMeta raccoglie metadati di trasporto e impronta degli argomenti utili
+// per audit e osservabilità.
+//
+// ATTENZIONE (confine di fiducia):
+//   - ClientName e ClientVersion provengono dall'handshake autodichiarato
+//     dall'host MCP e NON costituiscono in alcun modo un'identità autenticata.
+//   - Gli argomenti grezzi NON viaggiano mai in RequestMeta: solo digest SHA-256
+//     e dimensione in byte, così eventuali segreti o PII non finiscono nei log/audit.
 type RequestMeta struct {
 	RequestID       string
 	ProtocolVersion string
 	ClientName      string
 	ClientVersion   string
+	ArgsSHA256      string // formato "sha256:<hex>", vuoto se non ci sono argomenti
+	ArgsBytes       int
 }
 
 // ToolService è la porta (Clean Architecture) verso i use case del gateway
-// (implementata da mediation.Service o da un suo wrapper). Usa SOLO tipi di dominio:
-// i tipi dell'SDK MCP restano confinati in questo package.
+// (implementata da mediationBridge in cmd/gateway/bridge.go). Usa SOLO tipi di
+// dominio: i tipi dell'SDK MCP restano confinati in questo package.
 //
-// Il Flusso B è diviso in due: il core DECIDE (AuthorizeCall), l'adapter ESEGUE
-// (Forwarder). Così il risultato opaco di tools/call non attraversa mai il core e il
-// core non dipende da mcp.CallToolResult.
+// Il Flusso B è intenzionalmente diviso in due: il core DECIDE (AuthorizeCall),
+// l'adapter ESEGUE (Forwarder). Così il risultato opaco di tools/call non
+// attraversa mai il core e il core non dipende da mcp.CallToolResult.
 type ToolService interface {
 	// ListApprovedTools esegue il Flusso A: discovery dai backend, validazione,
-	// fingerprinting, scansione detection, decisione OPA/Rego e audit.
-	// Deve essere fail-closed: in caso di errore non restituisce cataloghi parziali.
+	// fingerprinting, scansione detection, decisione OPA/Rego, audit e aggiornamento
+	// del Registry. Deve essere fail-closed: nessun catalogo parziale in errore.
 	ListApprovedTools(ctx context.Context, meta RequestMeta) ([]domain.Tool, error)
 
-	// AuthorizeCall esegue la parte decisionale del Flusso B: il tool richiesto deve
-	// essere nel Registry con il fingerprint approvato e quello corrente deve
-	// coincidere (rug pull => ErrToolBlocked). Audit della richiesta incluso.
-	// Restituisce il tool approvato (con Backend) da usare per l'instradamento.
-	// Errori di sicurezza: avvolgere ErrToolBlocked. Fail-closed su ogni altro errore.
+	// AuthorizeCall esegue la parte decisionale del Flusso B: controlla allowlist
+	// nel Registry, re-fetch live, confronto fingerprint (rug pull => ErrToolBlocked)
+	// e audit pre-esecuzione obbligatorio (fail-closed).
+	// Restituisce il tool approvato (con Backend e Name) per il routing.
 	AuthorizeCall(ctx context.Context, meta RequestMeta, name string) (domain.Tool, error)
+}
+
+// CallOutcomeRecorder è una porta opzionale implementata dal bridge per registrare
+// l'esito osservazionale post-inoltro correlato tramite RequestID e Fingerprint.
+// È separata da ToolService così i mock minimali dei test non sono costretti ad
+// implementarla.
+type CallOutcomeRecorder interface {
+	RecordCallOutcome(ctx context.Context, meta RequestMeta, tool domain.Tool, reason string, dur time.Duration, err error)
 }
 
 // Forwarder esegue la chiamata già autorizzata verso il backend indicato.
@@ -194,10 +226,13 @@ func NewServer(svc ToolService, fwd Forwarder, cfg ServerConfig) (*Server, error
 				ListChanged: cfg.ListChanged,
 			},
 		},
-		// TODO(go doc github.com/modelcontextprotocol/go-sdk/mcp.Cacheable):
-		// agganciare qui SetCacheable per impedire caching lato host su tools/list,
-		// così da rendere effettive immediatamente revoche e quarantene dei tool.
-		// SetCacheable: func(ctx context.Context, req mcp.Request, c *mcp.Cacheable) { ... },
+		SetCacheable: func(_ context.Context, _ mcp.Request, c *mcp.Cacheable) {
+			if c == nil {
+				return
+			}
+			c.TTLMs = 0
+			c.CacheScope = "private"
+		},
 	}
 
 	mcpSrv := mcp.NewServer(&mcp.Implementation{
@@ -332,7 +367,7 @@ func (s *Server) handleListTools(ctx context.Context, req mcp.Request) (mcp.Resu
 		if err != nil {
 			s.logger.ErrorContext(ctx, "mapping ToSDK fallito in tools/list",
 				"backend", t.Backend,
-				"tool", t.Name,
+				"tool", truncateForLog(t.Name),
 				"err", err,
 			)
 			return nil, errors.New("errore interno nella preparazione del catalogo tool")
@@ -345,23 +380,57 @@ func (s *Server) handleListTools(ctx context.Context, req mcp.Request) (mcp.Resu
 	return &mcp.ListToolsResult{Tools: sdkTools}, nil
 }
 
-// handleCallTool implementa il Flusso B (Q4): verifica e blocca prima dell'inoltro,
-// preserva Arguments grezzi (json.RawMessage) e sanitizza il risultato in uscita.
+// handleCallTool implementa il Flusso B (Q4) in modo fail-closed:
+//  1. valida richiesta, nome tool e argomenti grezzi (senza decodificarli in mappe);
+//  2. calcola digest SHA-256 e dimensione degli esatti byte che verranno inoltrati;
+//  3. delega al core (AuthorizeCall) la verifica sul Registry, il re-fetch live
+//     anti rug-pull e la persistenza obbligatoria dell'audit pre-esecuzione;
+//  4. inoltra al backend usando SOLO Backend e Name del tool approvato;
+//  5. sanitizza _meta sul risultato e registra l'esito tramite CallOutcomeRecorder.
 func (s *Server) handleCallTool(ctx context.Context, req mcp.Request) (mcp.Result, error) {
 	callReq, ok := req.(*mcp.CallToolRequest)
 	if !ok || callReq == nil || callReq.Params == nil {
 		return nil, errors.New("richiesta tools/call non valida")
 	}
 
+	meta := extractRequestMeta(req)
+	meta.RequestID = fmt.Sprint(callReq.GetID())
+
 	name := callReq.Params.Name
 	if strings.TrimSpace(name) == "" {
 		return nil, errors.New("nome tool mancante in tools/call")
 	}
+	// Riusa validateToolText di mapper.go (stesso package mcpadapter): rifiuta
+	// lunghezze > MaxNameBytes, spazi, caratteri di controllo e lookalike Unicode
+	// prima ancora di interrogare il Registry o il backend.
+	if err := validateToolText(name, "", "", s.cfg.JSONLimits); err != nil {
+		s.logger.WarnContext(ctx, "tools/call rifiutata: nome tool non valido",
+			"tool", truncateForLog(name),
+			"request_id", meta.RequestID,
+			"protocol_version", meta.ProtocolVersion,
+			"err", err,
+		)
+		return nil, errors.New("nome tool non valido in tools/call")
+	}
 
-	meta := extractRequestMeta(req)
-	meta.RequestID = fmt.Sprint(callReq.GetID())
+	// Validazione strict e hashing degli argomenti grezzi sul confine di ingresso.
+	// Nota: s.cfg.JSONLimits.MaxBytes (default 256 KiB) si applica anche agli
+	// argomenti di tools/call; personalizzalo via ServerConfig.JSONLimits se un
+	// tool legittimo richiede payload più grandi.
+	cleanArgs, argsHash, argsBytes, err := validateCallArguments(callReq.Params.Arguments, s.cfg.JSONLimits)
+	if err != nil {
+		s.logger.WarnContext(ctx, "tools/call rifiutata: argomenti non validi",
+			"tool", truncateForLog(name),
+			"request_id", meta.RequestID,
+			"protocol_version", meta.ProtocolVersion,
+			"err", err,
+		)
+		return nil, errors.New("argomenti tools/call non validi")
+	}
+	meta.ArgsSHA256 = argsHash
+	meta.ArgsBytes = argsBytes
 
-	// 1) Il core decide (registry + fingerprint corrente + audit).
+	// 1) Il core decide (Registry + re-fetch live + rug pull + audit pre-esecuzione).
 	tool, err := s.svc.AuthorizeCall(ctx, meta, name)
 	if err != nil {
 		if errors.Is(err, ErrToolBlocked) {
@@ -369,39 +438,115 @@ func (s *Server) handleCallTool(ctx context.Context, req mcp.Request) (mcp.Resul
 				"tool", truncateForLog(name),
 				"request_id", meta.RequestID,
 				"protocol_version", meta.ProtocolVersion,
+				"args_bytes", meta.ArgsBytes,
+				"args_sha256", meta.ArgsSHA256,
 				"err", err,
 			)
 			// Comportamento Q4 confermato (errore di protocollo JSON-RPC).
-			// Alternativa LLM-friendly: CallToolResult con IsError: true.
+			// Alternativa LLM-friendly: restituire CallToolResult con IsError: true.
 			return nil, fmt.Errorf("tool %q bloccato dal gateway", truncateForLog(name))
 		}
 		s.logger.ErrorContext(ctx, "autorizzazione tools/call fallita",
 			"tool", truncateForLog(name),
 			"request_id", meta.RequestID,
+			"protocol_version", meta.ProtocolVersion,
+			"args_bytes", meta.ArgsBytes,
+			"args_sha256", meta.ArgsSHA256,
 			"err", err,
 		)
 		return nil, errors.New("esecuzione del tool non riuscita")
 	}
 
-	// 2) L'adapter esegue. Si usa il nome e il backend del tool APPROVATO, non quelli
-	// della richiesta. Meta, InputResponses e RequestState di CallToolParamsRaw non
-	// vengono inoltrati nell'MVP.
-	res, err := s.fwd.CallTool(ctx, tool.Backend, tool.Name, callReq.Params.Arguments)
+	// 2) L'adapter esegue usando Backend e Name del tool APPROVATO (mai quelli
+	// grezzi della richiesta). Meta, InputResponses e RequestState presenti su
+	// CallToolParamsRaw non vengono inoltrati nell'MVP.
+	start := time.Now()
+	res, err := s.fwd.CallTool(ctx, tool.Backend, tool.Name, cleanArgs)
+	dur := time.Since(start)
 	if err != nil {
+		s.recordOutcome(ctx, meta, tool, outcomeForwardError, dur, err)
 		s.logger.ErrorContext(ctx, "tools/call verso il backend fallita",
 			"tool", truncateForLog(tool.Name),
 			"backend", tool.Backend,
 			"request_id", meta.RequestID,
+			"duration_ms", dur.Milliseconds(),
 			"err", err,
 		)
 		return nil, errors.New("esecuzione del tool non riuscita")
 	}
 	if res == nil {
 		// Rispetta l'invariante di mcp.MethodHandler: mai (nil, nil) per un metodo.
-		return nil, errors.New("risposta tool vuota dal backend")
+		emptyErr := errors.New("risposta tool vuota dal backend")
+		s.recordOutcome(ctx, meta, tool, outcomeEmptyResult, dur, emptyErr)
+		s.logger.ErrorContext(ctx, "tools/call ha restituito risultato nil",
+			"tool", truncateForLog(tool.Name),
+			"backend", tool.Backend,
+			"request_id", meta.RequestID,
+			"duration_ms", dur.Milliseconds(),
+		)
+		return nil, emptyErr
 	}
 
-	return SanitizeCallToolResult(res), nil
+	// Chiusura fail-closed: l'MVP non media i retry multi-turn (InputResponses /
+	// RequestState su CallToolParamsRaw restano scartati in ingresso).
+	if res.NeedsInput() {
+		needsInputErr := errors.New("richiesta input aggiuntivo dal backend non supportata")
+		s.recordOutcome(ctx, meta, tool, outcomeNeedsInput, dur, needsInputErr)
+		s.logger.WarnContext(ctx, "tools/call rifiutata: backend ha richiesto input aggiuntivo",
+			"tool", truncateForLog(tool.Name),
+			"backend", tool.Backend,
+			"request_id", meta.RequestID,
+		)
+		return nil, errors.New("esecuzione del tool non riuscita")
+	}
+
+	cleaned := SanitizeCallToolResult(res)
+	outcome := outcomeExecutedOK
+	if cleaned.IsError {
+		outcome = outcomeToolIsError
+	}
+	s.recordOutcome(ctx, meta, tool, outcome, dur, nil)
+
+	return cleaned, nil
+}
+
+// recordOutcome notifica l'esito post-inoltro al CallOutcomeRecorder, se implementato.
+func (s *Server) recordOutcome(
+	ctx context.Context,
+	meta RequestMeta,
+	tool domain.Tool,
+	reason string,
+	dur time.Duration,
+	err error,
+) {
+	rec, ok := s.svc.(CallOutcomeRecorder)
+	if !ok {
+		return
+	}
+	rec.RecordCallOutcome(ctx, meta, tool, reason, dur, err)
+}
+
+// validateCallArguments verifica gli argomenti grezzi di tools/call e restituisce:
+//   - cleanArgs: gli esatti byte trimmed da inoltrare (nil se assenti);
+//   - argsSHA256: "sha256:<hex>" calcolato su cleanArgs (vuoto se assenti);
+//   - argsBytes: len(cleanArgs).
+//
+// Garantisce che i byte hashati nell'audit coincidano bit-per-bit con quelli
+// consegnati al backend, ed esclude array/stringhe/numeri/null (in MCP arguments
+// è un oggetto JSON opzionale).
+func validateCallArguments(raw json.RawMessage, limits JSONLimits) (json.RawMessage, string, int, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil, "", 0, nil
+	}
+	if err := ValidateStrictJSON(trimmed, limits); err != nil {
+		return nil, "", 0, fmt.Errorf("%w: %w", ErrInvalidArguments, err)
+	}
+	if firstNonSpaceByte(trimmed) != '{' {
+		return nil, "", 0, fmt.Errorf("%w: atteso oggetto JSON", ErrInvalidArguments)
+	}
+	sum := sha256.Sum256(trimmed)
+	return trimmed, "sha256:" + hex.EncodeToString(sum[:]), len(trimmed), nil
 }
 
 // SanitizeCallToolResult rimuove _meta dalla risposta di tools/call.
@@ -410,17 +555,16 @@ func (s *Server) handleCallTool(ctx context.Context, req mcp.Request) (mcp.Resul
 // l'SDK propaga automaticamente `_meta.io.modelcontextprotocol/serverInfo` del
 // backend reale fino all'host LLM, esponendo topologia/versioni interne e creando
 // un canale metadati cieco per eventuali annotazioni iniettate dal backend.
-//
-// TODO(go doc github.com/modelcontextprotocol/go-sdk/mcp.CallToolResult):
-// conferma i nomi esatti dei campi (in particolare Meta, StructuredContent, IsError,
-// ResultType e campi NeedsInput introdotti in 2026-07-28) qualora si voglia
-// ricostruire esplicitamente campo per campo o filtrare selettivamente solo alcune chiavi.
 func SanitizeCallToolResult(res *mcp.CallToolResult) *mcp.CallToolResult {
 	if res == nil {
 		return nil
 	}
+	// Copia superficiale per preservare i campi non esportati dell'SDK
+	// (es. resultType serializzato dal MarshalJSON personalizzato).
 	cleaned := *res
 	cleaned.Meta = nil
+	cleaned.InputRequests = nil
+	cleaned.RequestState = ""
 	return &cleaned
 }
 
@@ -462,8 +606,10 @@ func extractRequestMeta(req mcp.Request) RequestMeta {
 	if sr, ok := req.(serverRequestMeta); ok && sr != nil {
 		meta.ProtocolVersion = sr.ProtocolVersion()
 		if info := sr.ClientInfo(); info != nil {
-			meta.ClientName = info.Name
-			meta.ClientVersion = info.Version
+			// I valori autodichiarati dal client vengono normalizzati per evitare
+			// stringhe enormi o caratteri di controllo nei log/audit.
+			meta.ClientName = truncateForLog(info.Name)
+			meta.ClientVersion = truncateForLog(info.Version)
 		}
 	}
 	return meta
