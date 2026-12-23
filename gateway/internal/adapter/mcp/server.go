@@ -161,8 +161,18 @@ type ServerConfig struct {
 	// (es. ping OPA o verifica disponibilità componenti). Non passa dal middleware MCP.
 	HealthCheck func(context.Context) error
 
+	// JSONLimits si applica agli schemi dei tool (ToSDK) e alla validazione del nome.
 	JSONLimits JSONLimits
-	Logger     *slog.Logger
+
+	// ArgLimits si applica agli argomenti grezzi di tools/call (validateCallArguments).
+	// Separato da JSONLimits per ammettere interi oltre ±(2^53-1) e payload/profondità
+	// più ampi mantenendo il rifiuto di chiavi duplicate, UTF-8 invalido e surrogati spaiati.
+	// Se MaxBytes <= 0 viene derivato da MaxRequestBodyBytes in normalizzazione; se
+	// modifichi MaxRequestBodyBytes dopo DefaultServerConfig(), aggiorna anche
+	// ArgLimits.MaxBytes (o azzeralo per derivarlo).
+	ArgLimits JSONLimits
+
+	Logger *slog.Logger
 }
 
 // DefaultServerConfig fornisce valori sicuri e coerenti con le risultanze di Q1-Q6.
@@ -177,6 +187,7 @@ func DefaultServerConfig() ServerConfig {
 		DisableLocalhostProtection:   false,
 		PropagateRequestCancellation: true,
 		JSONLimits:                   DefaultJSONLimits(),
+		ArgLimits:                    DefaultArgLimits(),
 	}
 }
 
@@ -413,11 +424,9 @@ func (s *Server) handleCallTool(ctx context.Context, req mcp.Request) (mcp.Resul
 		return nil, errors.New("nome tool non valido in tools/call")
 	}
 
-	// Validazione strict e hashing degli argomenti grezzi sul confine di ingresso.
-	// Nota: s.cfg.JSONLimits.MaxBytes (default 256 KiB) si applica anche agli
-	// argomenti di tools/call; personalizzalo via ServerConfig.JSONLimits se un
-	// tool legittimo richiede payload più grandi.
-	cleanArgs, argsHash, argsBytes, err := validateCallArguments(callReq.Params.Arguments, s.cfg.JSONLimits)
+	// Validazione strict e hashing degli argomenti grezzi sul confine di ingresso,
+	// usando ArgLimits (separato da JSONLimits per gli schemi).
+	cleanArgs, argsHash, argsBytes, err := validateCallArguments(callReq.Params.Arguments, s.cfg.ArgLimits)
 	if err != nil {
 		s.logger.WarnContext(ctx, "tools/call rifiutata: argomenti non validi",
 			"tool", truncateForLog(name),
@@ -594,6 +603,7 @@ func validateAndNormalizeServerConfig(cfg ServerConfig) (ServerConfig, error) {
 		cfg.SessionTimeout = 0
 	}
 	cfg.JSONLimits = cfg.JSONLimits.withDefaults()
+	cfg.ArgLimits = cfg.ArgLimits.withArgDefaults(cfg.MaxRequestBodyBytes)
 	return cfg, nil
 }
 

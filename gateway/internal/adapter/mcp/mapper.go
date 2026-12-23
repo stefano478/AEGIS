@@ -46,6 +46,13 @@ const (
 	// singolo schema, arginando array o oggetti estremamente ampi.
 	defaultMaxJSONTokens = 10_000
 
+	// Limiti dedicati agli argomenti di tools/call: non attraversano JCS/detector/OPA,
+	// quindi ammettono annidamento e token più ampi mantenendo però la protezione
+	// anti-DoS e tutti i controlli di integrità sintattica (UTF-8, surrogati, chiavi
+	// duplicate, overflow IEEE-754). MaxBytes è allineato a defaultMaxRequestBodyBytes.
+	defaultMaxArgDepth  = 64
+	defaultMaxArgTokens = 100_000
+
 	// Limiti sui campi testuali. Il nome segue la raccomandazione della specifica MCP
 	// recente (1..128 caratteri in [A-Za-z0-9_.-]); descrizione e titolo sono limitati
 	// per evitare che un backend ostile gonfi le richieste verso il detector.
@@ -107,6 +114,24 @@ func DefaultJSONLimits() JSONLimits {
 	}
 }
 
+// DefaultArgLimits restituisce soglie dedicate agli argomenti grezzi di tools/call:
+// gli interi oltre ±(2^53-1) sono ammessi (StrictIJSONNumbers: false) poiché gli
+// argomenti non vengono sottoposti a fingerprinting JCS né inviati a detector/OPA,
+// profondità e token sono più ampi e MaxBytes coincide con defaultMaxRequestBodyBytes.
+// UTF-8 invalido, surrogati spaiati, chiavi duplicate e overflow IEEE-754 restano vietati.
+func DefaultArgLimits() JSONLimits {
+	return JSONLimits{
+		MaxBytes:           int(defaultMaxRequestBodyBytes),
+		MaxDepth:           defaultMaxArgDepth,
+		MaxTokens:          defaultMaxArgTokens,
+		StrictIJSONNumbers: false,
+
+		MaxNameBytes:        defaultMaxNameBytes,
+		MaxTitleBytes:       defaultMaxTitleBytes,
+		MaxDescriptionBytes: defaultMaxDescriptionBytes,
+	}
+}
+
 func (l JSONLimits) withDefaults() JSONLimits {
 	if l.MaxBytes <= 0 {
 		l.MaxBytes = defaultMaxJSONBytes
@@ -116,6 +141,32 @@ func (l JSONLimits) withDefaults() JSONLimits {
 	}
 	if l.MaxTokens <= 0 {
 		l.MaxTokens = defaultMaxJSONTokens
+	}
+	if l.MaxNameBytes <= 0 {
+		l.MaxNameBytes = defaultMaxNameBytes
+	}
+	if l.MaxTitleBytes <= 0 {
+		l.MaxTitleBytes = defaultMaxTitleBytes
+	}
+	if l.MaxDescriptionBytes <= 0 {
+		l.MaxDescriptionBytes = defaultMaxDescriptionBytes
+	}
+	return l
+}
+
+func (l JSONLimits) withArgDefaults(maxBodyBytes int64) JSONLimits {
+	if l.MaxBytes <= 0 {
+		if maxBodyBytes > 0 && maxBodyBytes <= int64(math.MaxInt) {
+			l.MaxBytes = int(maxBodyBytes)
+		} else {
+			l.MaxBytes = int(defaultMaxRequestBodyBytes)
+		}
+	}
+	if l.MaxDepth <= 0 {
+		l.MaxDepth = defaultMaxArgDepth
+	}
+	if l.MaxTokens <= 0 {
+		l.MaxTokens = defaultMaxArgTokens
 	}
 	if l.MaxNameBytes <= 0 {
 		l.MaxNameBytes = defaultMaxNameBytes
