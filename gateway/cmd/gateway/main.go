@@ -27,6 +27,12 @@ import (
 	"github.com/stefano478/AEGIS/gateway/internal/mediation"
 )
 
+const (
+	// Allineati ai default di internal/adapter/detector/client.go.
+	backendInitialBackoff = 200 * time.Millisecond
+	backendMaxBackoff     = 2 * time.Second
+)
+
 type backendConfig struct {
 	ID  string
 	URL string
@@ -38,11 +44,12 @@ type config struct {
 
 	// Configurato via AEGIS_BACKENDS=id=url,id=url (es. mcp-honest=...,mcp-poisoned=...).
 	// Il BackendID diventa il server_id del descrittore (wire.DescriptorFromTool).
-	Backends             []backendConfig
-	MaxTools             int
-	DisableStandaloneSSE bool
-	ListTimeout          time.Duration
-	CallTimeout          time.Duration
+	Backends              []backendConfig
+	BackendStartupTimeout time.Duration
+	MaxTools              int
+	DisableStandaloneSSE  bool
+	ListTimeout           time.Duration
+	CallTimeout           time.Duration
 
 	DetectorURL            string
 	DetectorStartupTimeout time.Duration
@@ -157,12 +164,15 @@ func run() error {
 	}
 
 	// 4) Client MCP backend con context dedicato: restano vivi durante il graceful
-	// shutdown HTTP, ma un segnale durante Connect abortisce subito il tentativo.
+	// shutdown HTTP, mentre startup timeout o segnali durante Connect abortiscono
+	// subito solo il tentativo del backend corrente.
 	backendCtx, backendCancel := context.WithCancel(context.Background())
 	defer backendCancel()
 
 	clients := make([]*mcpadapter.Client, 0, len(cfg.Backends))
+	backendCancels := make([]context.CancelFunc, 0, len(cfg.Backends))
 	router := make(mcpadapter.Router, len(cfg.Backends))
+	backendDownCh := make(chan error, len(cfg.Backends))
 
 	var (
 		shuttingDown atomic.Bool
@@ -177,11 +187,13 @@ func run() error {
 				logger.Warn("backend client close failed", "backend", c.BackendID(), "err", closeErr)
 			}
 		}
+		for _, c := range backendCancels {
+			c()
+		}
 		backendCancel()
 		waitWG.Wait()
 	}()
 
-	stopCancelConnect := context.AfterFunc(ctx, backendCancel)
 	for _, b := range cfg.Backends {
 		backendCfg := mcpadapter.DefaultClientConfig(b.ID, b.URL)
 		backendCfg.MaxTools = cfg.MaxTools
@@ -190,11 +202,20 @@ func run() error {
 		backendCfg.CallTimeout = cfg.CallTimeout
 		backendCfg.Logger = logger
 
-		client, connErr := mcpadapter.Connect(backendCtx, backendCfg)
+		bCtx, bCancel := context.WithCancel(backendCtx)
+		client, connErr := connectBackendWithRetry(
+			ctx,
+			bCtx,
+			bCancel,
+			backendCfg,
+			cfg.BackendStartupTimeout,
+			logger,
+		)
 		if connErr != nil {
-			stopCancelConnect()
+			bCancel()
 			return fmt.Errorf("connect backend MCP %q: %w", b.ID, connErr)
 		}
+		backendCancels = append(backendCancels, bCancel)
 		clients = append(clients, client)
 		router[client.BackendID()] = client
 
@@ -210,9 +231,18 @@ func run() error {
 				"backend", client.BackendID(),
 				"err", waitErr,
 			)
+			var downErr error
+			if waitErr != nil {
+				downErr = fmt.Errorf("backend MCP %q disconnected: %w", client.BackendID(), waitErr)
+			} else {
+				downErr = fmt.Errorf("backend MCP %q disconnected unexpectedly", client.BackendID())
+			}
+			select {
+			case backendDownCh <- downErr:
+			default:
+			}
 		})
 	}
-	stopCancelConnect()
 
 	multiBackend, err := mcpadapter.NewMultiBackend(clients...)
 	if err != nil {
@@ -303,10 +333,15 @@ func run() error {
 		"json_response", cfg.JSONResponse,
 	)
 
+	var exitErr error
 	select {
 	case serveErr := <-errCh:
 		return fmt.Errorf("http server: %w", serveErr)
+	case downErr := <-backendDownCh:
+		exitErr = downErr
+		logger.Warn("backend MCP disconnected; exiting for restart", "err", downErr)
 	case <-ctx.Done():
+		shuttingDown.Store(true)
 		logger.Info("shutdown signal received", "reason", ctx.Err())
 	}
 
@@ -315,12 +350,91 @@ func run() error {
 	if err := httpSrv.Shutdown(shutdownCtx); err != nil {
 		logger.Warn("graceful shutdown timed out; forcing close", "err", err)
 		if closeErr := httpSrv.Close(); closeErr != nil {
+			if exitErr != nil {
+				return fmt.Errorf("%w (http shutdown: %v; force close: %v)", exitErr, err, closeErr)
+			}
 			return fmt.Errorf("http shutdown: %w (force close: %v)", err, closeErr)
 		}
 	}
 
+	if exitErr != nil {
+		return exitErr
+	}
 	logger.Info("AEGIS gateway stopped cleanly")
 	return nil
+}
+
+// connectBackendWithRetry apre la sessione MCP con retry e backoff esponenziale
+// entro startupTimeout. Passa backendCtx (e non sctx) a mcpadapter.Connect così
+// lo stream SSE standalone resta vivo dopo lo startup; sctx cancella backendCtx
+// solo finché il singolo tentativo di Connect è in corso.
+func connectBackendWithRetry(
+	signalCtx context.Context,
+	backendCtx context.Context,
+	cancelBackend context.CancelFunc,
+	cfg mcpadapter.ClientConfig,
+	startupTimeout time.Duration,
+	logger *slog.Logger,
+) (*mcpadapter.Client, error) {
+	sctx, cancel := context.WithTimeout(signalCtx, startupTimeout)
+	defer cancel()
+
+	backoff := backendInitialBackoff
+	for attempt := 1; ; attempt++ {
+		if err := sctx.Err(); err != nil {
+			return nil, fmt.Errorf("backend %q startup aborted before attempt %d: %w", cfg.BackendID, attempt, err)
+		}
+
+		stopCancel := context.AfterFunc(sctx, cancelBackend)
+		client, err := mcpadapter.Connect(backendCtx, cfg)
+		stopped := stopCancel()
+
+		if err == nil {
+			// Se sctx è scaduto proprio mentre Connect terminava, backendCtx
+			// potrebbe essere già stato cancellato: chiude subito e fallisce.
+			if !stopped || sctx.Err() != nil {
+				_ = client.Close()
+				if ctxErr := sctx.Err(); ctxErr != nil {
+					return nil, fmt.Errorf("backend %q connected after startup deadline/cancel: %w", cfg.BackendID, ctxErr)
+				}
+				return nil, fmt.Errorf("backend %q startup canceled", cfg.BackendID)
+			}
+			if attempt > 1 {
+				logger.Info("backend MCP reachable after retry",
+					"backend", cfg.BackendID,
+					"attempts", attempt,
+				)
+			}
+			return client, nil
+		}
+
+		// Errori di configurazione locale: inutile attendere fino a startupTimeout.
+		if errors.Is(err, mcpadapter.ErrEmptyBackend) ||
+			errors.Is(err, mcpadapter.ErrInvalidEndpoint) ||
+			errors.Is(err, mcpadapter.ErrNegativeLimit) {
+			return nil, err
+		}
+
+		if ctxErr := sctx.Err(); ctxErr != nil {
+			return nil, fmt.Errorf("backend %q not reachable after %d attempts (%w): %w", cfg.BackendID, attempt, ctxErr, err)
+		}
+
+		logger.Warn("backend MCP not reachable yet",
+			"backend", cfg.BackendID,
+			"attempt", attempt,
+			"retry_in", backoff.String(),
+			"err", err,
+		)
+
+		timer := time.NewTimer(backoff)
+		select {
+		case <-timer.C:
+		case <-sctx.Done():
+			timer.Stop()
+			return nil, fmt.Errorf("backend %q not reachable after %d attempts (%w): %w", cfg.BackendID, attempt, sctx.Err(), err)
+		}
+		backoff = min(backoff*2, backendMaxBackoff)
+	}
 }
 
 func loadConfig() (config, error) {
@@ -340,6 +454,9 @@ func loadConfig() (config, error) {
 		return config{}, err
 	}
 	if cfg.LogLevel, err = envLogLevel("AEGIS_LOG_LEVEL", slog.LevelInfo); err != nil {
+		return config{}, err
+	}
+	if cfg.BackendStartupTimeout, err = envDuration("AEGIS_BACKEND_STARTUP_TIMEOUT", 30*time.Second); err != nil {
 		return config{}, err
 	}
 	if cfg.MaxTools, err = envInt("AEGIS_MAX_TOOLS", 1000); err != nil {
@@ -402,7 +519,7 @@ func loadConfig() (config, error) {
 
 	if cfg.DetectTimeout <= 0 || cfg.PolicyTimeout <= 0 || cfg.VerifyTimeout <= 0 ||
 		cfg.ListTimeout <= 0 || cfg.CallTimeout <= 0 || cfg.ShutdownTimeout <= 0 ||
-		cfg.DetectorStartupTimeout <= 0 {
+		cfg.DetectorStartupTimeout <= 0 || cfg.BackendStartupTimeout <= 0 {
 		return config{}, errors.New("all timeouts must be positive")
 	}
 	if cfg.MaxConcurrency <= 0 || cfg.MaxTools <= 0 || cfg.MaxRequestBodyBytes <= 0 || cfg.CacheMaxEntries <= 0 {
