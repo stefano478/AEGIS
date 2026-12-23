@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -18,6 +19,8 @@ import (
 	"syscall"
 	"time"
 
+	"golang.org/x/sync/singleflight"
+
 	auditadapter "github.com/stefano478/AEGIS/gateway/internal/adapter/audit"
 	cacheadapter "github.com/stefano478/AEGIS/gateway/internal/adapter/cache"
 	detectoradapter "github.com/stefano478/AEGIS/gateway/internal/adapter/detector"
@@ -31,6 +34,9 @@ const (
 	// Allineati ai default di internal/adapter/detector/client.go.
 	backendInitialBackoff = 200 * time.Millisecond
 	backendMaxBackoff     = 2 * time.Second
+
+	discoveryFlightKey       = "discover"
+	maxDiscoveryEpochRetries = 2
 )
 
 type backendConfig struct {
@@ -62,6 +68,7 @@ type config struct {
 
 	CacheMaxEntries int
 	CacheTTL        time.Duration
+	DiscoveryTTL    time.Duration
 
 	DetectTimeout  time.Duration
 	PolicyTimeout  time.Duration
@@ -77,14 +84,32 @@ type config struct {
 	ShutdownTimeout            time.Duration
 }
 
-// refreshingBridge aggiorna la detector_version prima di ogni discovery così da
-// non servire verdetti vecchi dalla cache LRU dopo un riavvio del Detection.
-// L'embedding di *mediationBridge promuove AuthorizeCall e RecordCallOutcome.
+type discoveryResult struct {
+	tools []domain.Tool
+	epoch uint64
+}
+
+// refreshingBridge applica una finestra di validità (TTL + epoca di revoca)
+// davanti a detector.Refresh e DiscoverTools, coalescendo le richieste concorrenti
+// con singleflight. L'embedding di *mediationBridge promuove AuthorizeCall e
+// RecordCallOutcome.
 type refreshingBridge struct {
 	*mediationBridge
 	detector       *detectoradapter.Client
 	refreshTimeout time.Duration
+	registry       *mediation.Registry
+	ttl            time.Duration
 	log            *slog.Logger
+
+	now func() time.Time // nil => time.Now (iniettabile nei test)
+
+	sf singleflight.Group
+
+	mu        sync.Mutex
+	cached    []domain.Tool
+	cachedAt  time.Time
+	cachedEp  uint64
+	hasCached bool
 }
 
 var (
@@ -93,20 +118,118 @@ var (
 	_ mediation.Backend              = (*mcpadapter.MultiBackend)(nil)
 )
 
+func (b *refreshingBridge) currentTime() time.Time {
+	if b.now != nil {
+		return b.now()
+	}
+	return time.Now()
+}
+
+func (b *refreshingBridge) loadCached(epoch uint64, now time.Time) ([]domain.Tool, bool) {
+	if b.ttl <= 0 {
+		return nil, false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.hasCached || b.cachedEp != epoch || !now.Before(b.cachedAt.Add(b.ttl)) {
+		return nil, false
+	}
+	return cloneTools(b.cached), true
+}
+
 func (b *refreshingBridge) ListApprovedTools(ctx context.Context, meta mcpadapter.RequestMeta) ([]domain.Tool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	for attempt := 0; attempt <= maxDiscoveryEpochRetries; attempt++ {
+		reqEpoch := b.registry.Epoch()
+		if tools, ok := b.loadCached(reqEpoch, b.currentTime()); ok {
+			return tools, nil
+		}
+
+		// DoChan + WithoutCancel: se il primo chiamante annulla il proprio context
+		// non fa fallire gli altri in attesa, mentre chi annulla esce subito.
+		ch := b.sf.DoChan(discoveryFlightKey, func() (any, error) {
+			return b.refreshAndDiscover(context.WithoutCancel(ctx), meta)
+		})
+
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case res := <-ch:
+			if res.Err != nil {
+				return nil, res.Err
+			}
+			dr := res.Val.(discoveryResult)
+			// Se una revoca è avvenuta dopo l'avvio di questo volo, non serviamo
+			// una lista potenzialmente precedente al rug pull.
+			if dr.epoch < reqEpoch {
+				if attempt == maxDiscoveryEpochRetries {
+					return nil, fmt.Errorf("discovery: %w", mediation.ErrCatalogStale)
+				}
+				continue
+			}
+			return cloneTools(dr.tools), nil
+		}
+	}
+	return nil, fmt.Errorf("discovery: %w", mediation.ErrCatalogStale)
+}
+
+func (b *refreshingBridge) refreshAndDiscover(ctx context.Context, meta mcpadapter.RequestMeta) (discoveryResult, error) {
 	rctx, cancel := context.WithTimeout(ctx, b.refreshTimeout)
 	err := b.detector.Refresh(rctx)
 	cancel()
 	if err != nil {
 		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			return discoveryResult{}, ctx.Err()
 		}
 		// Log e proseguimento: eventuali miss verso il detector falliranno in UNKNOWN.
 		// Per fail-closed anche con cache calda quando /v1/version è irraggiungibile:
-		// return nil, fmt.Errorf("refresh detector version: %w", err)
-		b.log.WarnContext(ctx, "detector version refresh failed before discovery", "err", err)
+		// return discoveryResult{}, fmt.Errorf("refresh detector version: %w", err)
+		if b.log != nil {
+			b.log.WarnContext(ctx, "detector version refresh failed before discovery", "err", err)
+		}
 	}
-	return b.mediationBridge.ListApprovedTools(ctx, meta)
+
+	runEpoch := b.registry.Epoch()
+	tools, err := b.mediationBridge.ListApprovedTools(ctx, meta)
+	if err != nil {
+		return discoveryResult{}, err
+	}
+
+	stored := cloneTools(tools)
+	res := discoveryResult{tools: stored, epoch: runEpoch}
+	if b.ttl > 0 {
+		now := b.currentTime()
+		b.mu.Lock()
+		if b.registry.Epoch() == runEpoch && (!b.hasCached || runEpoch >= b.cachedEp) {
+			b.cached = stored
+			b.cachedAt = now
+			b.cachedEp = runEpoch
+			b.hasCached = true
+		}
+		b.mu.Unlock()
+	}
+	return res, nil
+}
+
+func cloneTools(in []domain.Tool) []domain.Tool {
+	out := make([]domain.Tool, len(in))
+	for i, t := range in {
+		if raw, ok := t.InputSchema.(json.RawMessage); ok {
+			t.InputSchema = slices.Clone(raw)
+		} else if raw, ok := t.InputSchema.([]byte); ok {
+			t.InputSchema = slices.Clone(raw)
+		}
+		if raw, ok := t.OutputSchema.(json.RawMessage); ok {
+			t.OutputSchema = slices.Clone(raw)
+		} else if raw, ok := t.OutputSchema.([]byte); ok {
+			t.OutputSchema = slices.Clone(raw)
+		}
+		out[i] = t
+	}
+	return out
 }
 
 func main() {
@@ -271,6 +394,8 @@ func run() error {
 		mediationBridge: &mediationBridge{svc: svc},
 		detector:        detectorClient,
 		refreshTimeout:  cfg.DetectTimeout,
+		registry:        registry,
+		ttl:             cfg.DiscoveryTTL,
 		log:             logger,
 	}
 
@@ -329,6 +454,7 @@ func run() error {
 		"audit_path", cfg.AuditPath,
 		"cache_max_entries", cfg.CacheMaxEntries,
 		"cache_ttl", cfg.CacheTTL.String(),
+		"discovery_ttl", cfg.DiscoveryTTL.String(),
 		"stateless", cfg.Stateless,
 		"json_response", cfg.JSONResponse,
 	)
@@ -483,6 +609,9 @@ func loadConfig() (config, error) {
 	if cfg.CacheTTL, err = envDuration("AEGIS_CACHE_TTL", 10*time.Minute); err != nil {
 		return config{}, err
 	}
+	if cfg.DiscoveryTTL, err = envDuration("AEGIS_DISCOVERY_TTL", 5*time.Second); err != nil {
+		return config{}, err
+	}
 	if cfg.DetectTimeout, err = envDuration("AEGIS_DETECT_TIMEOUT", 2*time.Second); err != nil {
 		return config{}, err
 	}
@@ -525,8 +654,8 @@ func loadConfig() (config, error) {
 	if cfg.MaxConcurrency <= 0 || cfg.MaxTools <= 0 || cfg.MaxRequestBodyBytes <= 0 || cfg.CacheMaxEntries <= 0 {
 		return config{}, errors.New("AEGIS_MAX_CONCURRENCY, AEGIS_MAX_TOOLS, AEGIS_MAX_REQUEST_BODY_BYTES and AEGIS_CACHE_MAX_ENTRIES must be positive")
 	}
-	if cfg.CacheTTL < 0 {
-		return config{}, errors.New("AEGIS_CACHE_TTL cannot be negative")
+	if cfg.CacheTTL < 0 || cfg.DiscoveryTTL < 0 {
+		return config{}, errors.New("AEGIS_CACHE_TTL and AEGIS_DISCOVERY_TTL cannot be negative")
 	}
 	if !cfg.Stateless && cfg.SessionTimeout <= 0 {
 		return config{}, errors.New("AEGIS_SESSION_TIMEOUT must be positive in stateful mode")
