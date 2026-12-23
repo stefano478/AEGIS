@@ -7,10 +7,13 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -24,12 +27,18 @@ import (
 	"github.com/stefano478/AEGIS/gateway/internal/mediation"
 )
 
+type backendConfig struct {
+	ID  string
+	URL string
+}
+
 type config struct {
 	ListenAddr string
 	LogLevel   slog.Level
 
-	BackendID            string
-	BackendURL           string
+	// Configurato via AEGIS_BACKENDS=id=url,id=url (es. mcp-honest=...,mcp-poisoned=...).
+	// Il BackendID diventa il server_id del descrittore (wire.DescriptorFromTool).
+	Backends             []backendConfig
 	MaxTools             int
 	DisableStandaloneSSE bool
 	ListTimeout          time.Duration
@@ -74,6 +83,7 @@ type refreshingBridge struct {
 var (
 	_ mcpadapter.ToolService         = (*refreshingBridge)(nil)
 	_ mcpadapter.CallOutcomeRecorder = (*refreshingBridge)(nil)
+	_ mediation.Backend              = (*mcpadapter.MultiBackend)(nil)
 )
 
 func (b *refreshingBridge) ListApprovedTools(ctx context.Context, meta mcpadapter.RequestMeta) ([]domain.Tool, error) {
@@ -146,57 +156,75 @@ func run() error {
 		return fmt.Errorf("init detector adapter: %w", err)
 	}
 
-	// 4) Backend MCP client con context dedicato: resta vivo durante il graceful
+	// 4) Client MCP backend con context dedicato: restano vivi durante il graceful
 	// shutdown HTTP, ma un segnale durante Connect abortisce subito il tentativo.
 	backendCtx, backendCancel := context.WithCancel(context.Background())
 	defer backendCancel()
 
-	backendCfg := mcpadapter.DefaultClientConfig(cfg.BackendID, cfg.BackendURL)
-	backendCfg.MaxTools = cfg.MaxTools
-	backendCfg.DisableStandaloneSSE = cfg.DisableStandaloneSSE
-	backendCfg.ListTimeout = cfg.ListTimeout
-	backendCfg.CallTimeout = cfg.CallTimeout
-	backendCfg.Logger = logger
-
-	stopCancelConnect := context.AfterFunc(ctx, backendCancel)
-	backendClient, err := mcpadapter.Connect(backendCtx, backendCfg)
-	stopCancelConnect()
-	if err != nil {
-		return fmt.Errorf("connect backend MCP: %w", err)
-	}
+	clients := make([]*mcpadapter.Client, 0, len(cfg.Backends))
+	router := make(mcpadapter.Router, len(cfg.Backends))
 
 	var (
-		backendDown  atomic.Bool
 		shuttingDown atomic.Bool
+		downMu       sync.Mutex
+		downBackends = make(map[string]struct{})
+		waitWG       sync.WaitGroup
 	)
-	waitDone := make(chan struct{})
-	go func() {
-		defer close(waitDone)
-		waitErr := backendClient.Wait()
-		if shuttingDown.Load() {
-			return
-		}
-		backendDown.Store(true)
-		logger.Error("backend MCP session terminated unexpectedly",
-			"backend", backendClient.BackendID(),
-			"err", waitErr,
-		)
-	}()
 	defer func() {
 		shuttingDown.Store(true)
-		if closeErr := backendClient.Close(); closeErr != nil {
-			logger.Warn("backend client close failed", "backend", backendClient.BackendID(), "err", closeErr)
+		for _, c := range clients {
+			if closeErr := c.Close(); closeErr != nil {
+				logger.Warn("backend client close failed", "backend", c.BackendID(), "err", closeErr)
+			}
 		}
 		backendCancel()
-		<-waitDone
+		waitWG.Wait()
 	}()
+
+	stopCancelConnect := context.AfterFunc(ctx, backendCancel)
+	for _, b := range cfg.Backends {
+		backendCfg := mcpadapter.DefaultClientConfig(b.ID, b.URL)
+		backendCfg.MaxTools = cfg.MaxTools
+		backendCfg.DisableStandaloneSSE = cfg.DisableStandaloneSSE
+		backendCfg.ListTimeout = cfg.ListTimeout
+		backendCfg.CallTimeout = cfg.CallTimeout
+		backendCfg.Logger = logger
+
+		client, connErr := mcpadapter.Connect(backendCtx, backendCfg)
+		if connErr != nil {
+			stopCancelConnect()
+			return fmt.Errorf("connect backend MCP %q: %w", b.ID, connErr)
+		}
+		clients = append(clients, client)
+		router[client.BackendID()] = client
+
+		waitWG.Go(func() {
+			waitErr := client.Wait()
+			if shuttingDown.Load() {
+				return
+			}
+			downMu.Lock()
+			downBackends[client.BackendID()] = struct{}{}
+			downMu.Unlock()
+			logger.Error("backend MCP session terminated unexpectedly",
+				"backend", client.BackendID(),
+				"err", waitErr,
+			)
+		})
+	}
+	stopCancelConnect()
+
+	multiBackend, err := mcpadapter.NewMultiBackend(clients...)
+	if err != nil {
+		return fmt.Errorf("init multi backend: %w", err)
+	}
 
 	// 5) Cache LRU in-memory (soddisfa direttamente mediation.Cache) e core di mediazione.
 	verdictCache := cacheadapter.New(cfg.CacheMaxEntries, cfg.CacheTTL)
 	registry := mediation.NewRegistry()
 
 	svc, err := mediation.New(mediation.Deps{
-		Backend:  backendClient,
+		Backend:  multiBackend,
 		Detector: detectorClient,
 		Policy:   policyClient,
 		Cache:    verdictCache,
@@ -209,9 +237,6 @@ func run() error {
 	}
 
 	// 6) Server MCP proxy + endpoint HTTP (/health e /mcp).
-	router := mcpadapter.Router{
-		backendClient.BackendID(): backendClient,
-	}
 	bridge := &refreshingBridge{
 		mediationBridge: &mediationBridge{svc: svc},
 		detector:        detectorClient,
@@ -229,10 +254,18 @@ func run() error {
 	srvCfg.PropagateRequestCancellation = true
 	srvCfg.Logger = logger
 	srvCfg.HealthCheck = func(context.Context) error {
-		if backendDown.Load() {
-			return errors.New("backend MCP disconnected")
+		downMu.Lock()
+		if len(downBackends) == 0 {
+			downMu.Unlock()
+			return nil
 		}
-		return nil
+		ids := make([]string, 0, len(downBackends))
+		for id := range downBackends {
+			ids = append(ids, id)
+		}
+		downMu.Unlock()
+		slices.Sort(ids)
+		return fmt.Errorf("backend MCP disconnected: %s", strings.Join(ids, ", "))
 	}
 
 	mcpSrv, err := mcpadapter.NewServer(bridge, router, srvCfg)
@@ -253,10 +286,13 @@ func run() error {
 		}
 	}()
 
+	backendList := make([]string, len(cfg.Backends))
+	for i, b := range cfg.Backends {
+		backendList[i] = b.ID + "=" + b.URL
+	}
 	logger.Info("AEGIS gateway started",
 		"listen", ln.Addr().String(),
-		"backend", cfg.BackendID,
-		"backend_url", cfg.BackendURL,
+		"backends", backendList,
 		"detector_url", cfg.DetectorURL,
 		"detector_version", detectorClient.Version(),
 		"policy_url", cfg.PolicyURL,
@@ -291,8 +327,6 @@ func loadConfig() (config, error) {
 	var err error
 	cfg := config{
 		ListenAddr: envString("AEGIS_LISTEN_ADDR", "127.0.0.1:8080"),
-		BackendID:  envString("AEGIS_BACKEND_ID", "backend"),
-		BackendURL: strings.TrimSpace(os.Getenv("AEGIS_BACKEND_URL")),
 
 		DetectorURL:           envString("AEGIS_DETECTOR_URL", "http://127.0.0.1:8000"),
 		PolicyURL:             envString("AEGIS_POLICY_URL", "http://127.0.0.1:8001"),
@@ -302,8 +336,8 @@ func loadConfig() (config, error) {
 		AuditPath: envString("AEGIS_AUDIT_PATH", "./data/audit.jsonl"),
 	}
 
-	if cfg.BackendURL == "" {
-		return config{}, errors.New("AEGIS_BACKEND_URL is required")
+	if cfg.Backends, err = loadBackends(); err != nil {
+		return config{}, err
 	}
 	if cfg.LogLevel, err = envLogLevel("AEGIS_LOG_LEVEL", slog.LevelInfo); err != nil {
 		return config{}, err
@@ -382,6 +416,60 @@ func loadConfig() (config, error) {
 	}
 
 	return cfg, nil
+}
+
+func loadBackends() ([]backendConfig, error) {
+	if raw := strings.TrimSpace(os.Getenv("AEGIS_BACKENDS")); raw != "" {
+		return parseBackends(raw)
+	}
+	// Fallback per ambienti esistenti con singolo backend.
+	id := envString("AEGIS_BACKEND_ID", "backend")
+	endpoint := strings.TrimSpace(os.Getenv("AEGIS_BACKEND_URL"))
+	if endpoint == "" {
+		return nil, errors.New("AEGIS_BACKENDS or AEGIS_BACKEND_URL is required")
+	}
+	if err := validateBackendURL(endpoint); err != nil {
+		return nil, fmt.Errorf("AEGIS_BACKEND_URL=%q: %w", endpoint, err)
+	}
+	return []backendConfig{{ID: id, URL: endpoint}}, nil
+}
+
+func parseBackends(raw string) ([]backendConfig, error) {
+	parts := strings.Split(raw, ",")
+	out := make([]backendConfig, 0, len(parts))
+	seen := make(map[string]struct{}, len(parts))
+	for i, part := range parts {
+		entry := strings.TrimSpace(part)
+		if entry == "" {
+			return nil, fmt.Errorf("AEGIS_BACKENDS: empty entry at position %d", i+1)
+		}
+		id, endpoint, ok := strings.Cut(entry, "=")
+		id = strings.TrimSpace(id)
+		endpoint = strings.TrimSpace(endpoint)
+		if !ok || id == "" || endpoint == "" {
+			return nil, fmt.Errorf("AEGIS_BACKENDS: invalid entry %q (expected id=url, e.g. mcp-honest=http://127.0.0.1:9001/mcp)", entry)
+		}
+		if strings.ContainsAny(id, " \t\r\n") {
+			return nil, fmt.Errorf("AEGIS_BACKENDS: backend id %q cannot contain whitespace", id)
+		}
+		if _, dup := seen[id]; dup {
+			return nil, fmt.Errorf("AEGIS_BACKENDS: duplicate backend id %q", id)
+		}
+		if err := validateBackendURL(endpoint); err != nil {
+			return nil, fmt.Errorf("AEGIS_BACKENDS: backend %q URL %q: %w", id, endpoint, err)
+		}
+		seen[id] = struct{}{}
+		out = append(out, backendConfig{ID: id, URL: endpoint})
+	}
+	return out, nil
+}
+
+func validateBackendURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return errors.New("expected http or https URL with host")
+	}
+	return nil
 }
 
 func envString(key, fallback string) string {
