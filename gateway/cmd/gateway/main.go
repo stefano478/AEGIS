@@ -37,6 +37,8 @@ const (
 
 	discoveryFlightKey       = "discover"
 	maxDiscoveryEpochRetries = 2
+
+	msgBackendNotReachable = "backend %q not reachable after %d attempts (%w): %w"
 )
 
 type backendConfig struct {
@@ -239,7 +241,12 @@ func main() {
 	}
 }
 
-func run() error {
+func run() error { return runWithListener(nil) }
+
+// runWithListener: se ln != nil viene usato al posto di net.Listen(cfg.ListenAddr).
+// Una volta partito Serve, httpSrv ne diventa proprietario (Shutdown lo chiude);
+// se la funzione esce prima di Serve, la chiusura di ln resta a carico del chiamante.
+func runWithListener(ln net.Listener) error {
 	cfg, err := loadConfig()
 	if err != nil {
 		return fmt.Errorf("config: %w", err)
@@ -408,20 +415,7 @@ func run() error {
 	srvCfg.EnableCrossOriginProtection = cfg.CrossOriginProtection
 	srvCfg.PropagateRequestCancellation = true
 	srvCfg.Logger = logger
-	srvCfg.HealthCheck = func(context.Context) error {
-		downMu.Lock()
-		if len(downBackends) == 0 {
-			downMu.Unlock()
-			return nil
-		}
-		ids := make([]string, 0, len(downBackends))
-		for id := range downBackends {
-			ids = append(ids, id)
-		}
-		downMu.Unlock()
-		slices.Sort(ids)
-		return fmt.Errorf("backend MCP disconnected: %s", strings.Join(ids, ", "))
-	}
+	srvCfg.HealthCheck = healthCheckFor(&downMu, downBackends)
 
 	mcpSrv, err := mcpadapter.NewServer(bridge, router, srvCfg)
 	if err != nil {
@@ -429,9 +423,11 @@ func run() error {
 	}
 	httpSrv := mcpSrv.NewHTTPServer(cfg.ListenAddr)
 
-	ln, err := net.Listen("tcp", cfg.ListenAddr)
-	if err != nil {
-		return fmt.Errorf("listen on %s: %w", cfg.ListenAddr, err)
+	if ln == nil {
+		ln, err = net.Listen("tcp", cfg.ListenAddr)
+		if err != nil {
+			return fmt.Errorf("listen on %s: %w", cfg.ListenAddr, err)
+		}
 	}
 
 	errCh := make(chan error, 1)
@@ -490,6 +486,25 @@ func run() error {
 	return nil
 }
 
+// healthCheckFor restituisce la funzione di readiness per GET /health, elencando
+// in ordine lessicografico gli eventuali backend MCP disconnessi.
+func healthCheckFor(downMu *sync.Mutex, downBackends map[string]struct{}) func(context.Context) error {
+	return func(context.Context) error {
+		downMu.Lock()
+		if len(downBackends) == 0 {
+			downMu.Unlock()
+			return nil
+		}
+		ids := make([]string, 0, len(downBackends))
+		for id := range downBackends {
+			ids = append(ids, id)
+		}
+		downMu.Unlock()
+		slices.Sort(ids)
+		return fmt.Errorf("backend MCP disconnected: %s", strings.Join(ids, ", "))
+	}
+}
+
 // connectBackendWithRetry apre la sessione MCP con retry e backoff esponenziale
 // entro startupTimeout. Passa backendCtx (e non sctx) a mcpadapter.Connect così
 // lo stream SSE standalone resta vivo dopo lo startup; sctx cancella backendCtx
@@ -542,7 +557,7 @@ func connectBackendWithRetry(
 		}
 
 		if ctxErr := sctx.Err(); ctxErr != nil {
-			return nil, fmt.Errorf("backend %q not reachable after %d attempts (%w): %w", cfg.BackendID, attempt, ctxErr, err)
+			return nil, fmt.Errorf(msgBackendNotReachable, cfg.BackendID, attempt, ctxErr, err)
 		}
 
 		logger.Warn("backend MCP not reachable yet",
@@ -557,7 +572,7 @@ func connectBackendWithRetry(
 		case <-timer.C:
 		case <-sctx.Done():
 			timer.Stop()
-			return nil, fmt.Errorf("backend %q not reachable after %d attempts (%w): %w", cfg.BackendID, attempt, sctx.Err(), err)
+			return nil, fmt.Errorf(msgBackendNotReachable, cfg.BackendID, attempt, sctx.Err(), err)
 		}
 		backoff = min(backoff*2, backendMaxBackoff)
 	}

@@ -9,7 +9,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"reflect"
+
+	// "reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -161,18 +162,23 @@ func connectInMemory(t *testing.T, svc ToolService, fwd Forwarder, cfg ServerCon
 
 func newNeedsInputResult(t *testing.T) *mcp.CallToolResult {
 	t.Helper()
-	res := &mcp.CallToolResult{
-		RequestState: "opaque-state",
+
+	var res mcp.CallToolResult
+
+	raw := []byte(`{
+        "resultType": "input_required",
+        "requestState": "opaque-state"
+    }`)
+
+	if err := json.Unmarshal(raw, &res); err != nil {
+		t.Fatalf("unmarshal input-required result: %v", err)
 	}
-	// Popola InputRequests senza dipendere dal nome del tipo elemento interno di go-sdk.
-	field := reflect.ValueOf(res).Elem().FieldByName("InputRequests")
-	if field.IsValid() && field.CanSet() && field.Kind() == reflect.Slice {
-		field.Set(reflect.MakeSlice(field.Type(), 1, 1))
-	}
+
 	if !res.NeedsInput() {
-		t.Fatal("CallToolResult.NeedsInput() == false: verificare il costruttore in `go doc github.com/modelcontextprotocol/go-sdk/mcp.CallToolResult`")
+		t.Fatal("expected NeedsInput() == true")
 	}
-	return res
+
+	return &res
 }
 
 func TestNewServer_Validation(t *testing.T) {
@@ -361,8 +367,17 @@ func TestServer_CallTool_Q4AllowRawArgsAndSanitize(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CallTool: %v", err)
 	}
-	if len(res.Meta) != 0 || res.RequestState != "" || len(res.InputRequests) != 0 || res.IsError {
+	if res.RequestState != "" ||
+		len(res.InputRequests) != 0 || res.IsError {
 		t.Fatalf("CallToolResult not sanitized: %+v", res)
+	}
+
+	if _, leaked := res.Meta["io.modelcontextprotocol/serverInfo"]; !leaked {
+		t.Fatal("expected gateway serverInfo metadata")
+	}
+
+	if strings.Contains(fmt.Sprint(res.Meta), "secret-backend") {
+		t.Fatalf("backend metadata leaked: %+v", res.Meta)
 	}
 	if len(res.Content) != 1 {
 		t.Fatalf("len(Content) = %d, want 1", len(res.Content))
@@ -411,12 +426,19 @@ func TestServer_CallTool_EmptyArgsAndMinimalService(t *testing.T) {
 			t.Fatalf("CallTool: %v", err)
 		}
 		_, meta, _, outcomes := svc.snapshot()
-		if meta.ArgsSHA256 != "" || meta.ArgsBytes != 0 {
-			t.Fatalf("expected empty args meta, got %+v", meta)
+		emptyHash := sha256.Sum256([]byte("{}"))
+		wantHash := "sha256:" + hex.EncodeToString(emptyHash[:])
+
+		if meta.ArgsSHA256 != wantHash || meta.ArgsBytes != 2 {
+			t.Fatalf(
+				"expected normalized empty object args: hash=%s bytes=2, got %+v",
+				wantHash,
+				meta,
+			)
 		}
 		_, _, _, gotArgs := fwd.snapshot()
-		if gotArgs != nil {
-			t.Fatalf("expected nil forwarded args, got %q", gotArgs)
+		if string(gotArgs) != "{}" {
+			t.Fatalf("forwarded args = %q, want {}", gotArgs)
 		}
 		if len(outcomes) != 1 || outcomes[0].reason != outcomeExecutedOK {
 			t.Fatalf("unexpected outcomes: %+v", outcomes)
@@ -553,8 +575,12 @@ func TestServer_CallTool_BlockedAndErrorPaths(t *testing.T) {
 		if err != nil {
 			t.Fatalf("CallTool: %v", err)
 		}
-		if !res.IsError || len(res.Meta) != 0 || res.RequestState != "" {
+		if !res.IsError || res.RequestState != "" {
 			t.Fatalf("unexpected result: %+v", res)
+		}
+
+		if _, leaked := res.Meta["x"]; leaked {
+			t.Fatalf("backend metadata leaked: %+v", res.Meta)
 		}
 		_, _, _, outcomes := svc.snapshot()
 		if len(outcomes) != 1 || outcomes[0].reason != outcomeToolIsError || outcomes[0].err != nil {

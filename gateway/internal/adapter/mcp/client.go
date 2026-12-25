@@ -216,7 +216,20 @@ func (c *Client) ListTools(ctx context.Context) ([]domain.Tool, error) {
 
 	for sdkTool, iterErr := range session.Tools(opCtx, nil) {
 		if iterErr != nil {
-			return nil, fmt.Errorf("backend %q tools/list: %w", c.cfg.BackendID, iterErr)
+			if errors.Is(iterErr, ErrResponseTooLarge) ||
+				strings.Contains(iterErr.Error(), ErrResponseTooLarge.Error()) {
+				return nil, fmt.Errorf(
+					"backend %q tools/list: %w",
+					c.cfg.BackendID,
+					ErrResponseTooLarge,
+				)
+			}
+
+			return nil, fmt.Errorf(
+				"backend %q tools/list: %w",
+				c.cfg.BackendID,
+				iterErr,
+			)
 		}
 		if len(tools) >= c.cfg.MaxTools {
 			return nil, fmt.Errorf("backend %q: %w (limite=%d)",
