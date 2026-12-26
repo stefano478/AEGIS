@@ -80,6 +80,52 @@ type sseNotifyWriter struct {
 	wroteHeader bool
 }
 
+type fakeClient struct{ closed atomic.Bool }
+
+func (f *fakeClient) Close() error { f.closed.Store(true); return nil }
+
+func TestConnectBounded_ReturnsAtDeadlineEvenIfConnectIgnoresContext(t *testing.T) {
+	sctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	var cancelled atomic.Bool
+	late := &fakeClient{}
+
+	start := time.Now()
+	c, err := connectBounded(sctx, func() { cancelled.Store(true) }, func() (*fakeClient, error) {
+		time.Sleep(300 * time.Millisecond) // ignora ogni context
+		return late, nil
+	})
+	if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
+		t.Fatalf("took %v, want ~50ms", elapsed)
+	}
+	if c != nil || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("c=%v err=%v", c, err)
+	}
+	if !cancelled.Load() {
+		t.Fatal("cancelBackend not called")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for !late.closed.Load() {
+		if time.Now().After(deadline) {
+			t.Fatal("late client was never closed (leak)")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestConnectBounded_SuccessAndError(t *testing.T) {
+	want := &fakeClient{}
+	c, err := connectBounded(context.Background(), func() {}, func() (*fakeClient, error) { return want, nil })
+	if err != nil || c != want || want.closed.Load() {
+		t.Fatalf("c=%v err=%v closed=%v", c, err, want.closed.Load())
+	}
+	boom := errors.New("boom")
+	_, err = connectBounded(context.Background(), func() {}, func() (*fakeClient, error) { return nil, boom })
+	if !errors.Is(err, boom) {
+		t.Fatalf("err=%v", err)
+	}
+}
+
 func (w *sseNotifyWriter) WriteHeader(code int) {
 	w.ResponseWriter.WriteHeader(code)
 	if !w.wroteHeader {

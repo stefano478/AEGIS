@@ -123,11 +123,47 @@ type refreshingBridge struct {
 	hasCached bool
 }
 
+// WARN: Tentativo di risoluzione dell'errore sul test di connectBackendWithRetry
+type connectResult[C any] struct {
+	client C
+	err    error
+}
+
 var (
 	_ mcpadapter.ToolService         = (*refreshingBridge)(nil)
 	_ mcpadapter.CallOutcomeRecorder = (*refreshingBridge)(nil)
 	_ mediation.Backend              = (*mcpadapter.MultiBackend)(nil)
 )
+
+// connectBounded esegue connect() in una goroutine e rispetta sctx anche se
+// connect() ignora la cancellazione del proprio context. Alla scadenza annulla
+// il context del backend, restituisce subito sctx.Err() e lascia a una goroutine
+// il compito di chiudere un eventuale client che arrivi in ritardo.
+func connectBounded[C interface{ Close() error }](
+	sctx context.Context,
+	cancelBackend context.CancelFunc,
+	connect func() (C, error),
+) (C, error) {
+	ch := make(chan connectResult[C], 1)
+	go func() {
+		c, err := connect()
+		ch <- connectResult[C]{client: c, err: err}
+	}()
+
+	select {
+	case r := <-ch:
+		return r.client, r.err
+	case <-sctx.Done():
+		cancelBackend()
+		go func() {
+			if r := <-ch; r.err == nil {
+				_ = r.client.Close()
+			}
+		}()
+		var zero C
+		return zero, sctx.Err()
+	}
+}
 
 func (b *refreshingBridge) currentTime() time.Time {
 	if b.now != nil {
@@ -644,19 +680,15 @@ func connectBackendWithRetry(
 			return nil, fmt.Errorf("backend %q startup aborted before attempt %d: %w", cfg.BackendID, attempt, err)
 		}
 
-		stopCancel := context.AfterFunc(sctx, cancelBackend)
-		client, err := mcpadapter.Connect(backendCtx, cfg)
-		stopped := stopCancel()
+		client, err := connectBounded(sctx, cancelBackend, func() (*mcpadapter.Client, error) {
+			return mcpadapter.Connect(backendCtx, cfg)
+		})
 
 		if err == nil {
-			// Se sctx è scaduto proprio mentre Connect terminava, backendCtx
-			// potrebbe essere già stato cancellato: chiude subito e fallisce.
-			if !stopped || sctx.Err() != nil {
+			// Connect riuscita ma budget già scaduto o annullato: chiude e fallisce.
+			if ctxErr := sctx.Err(); ctxErr != nil {
 				_ = client.Close()
-				if ctxErr := sctx.Err(); ctxErr != nil {
-					return nil, fmt.Errorf("backend %q connected after startup deadline/cancel: %w", cfg.BackendID, ctxErr)
-				}
-				return nil, fmt.Errorf("backend %q startup canceled", cfg.BackendID)
+				return nil, fmt.Errorf("backend %q connected after startup deadline/cancel: %w", cfg.BackendID, ctxErr)
 			}
 			if attempt > 1 {
 				logger.Info("backend MCP reachable after retry",
