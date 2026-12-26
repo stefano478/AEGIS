@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/stefano478/AEGIS/gateway/internal/domain"
@@ -43,6 +44,7 @@ var (
 	ErrTooManyTools      = errors.New("numero di tool restituiti dal backend oltre il limite")
 	ErrDuplicateToolName = errors.New("nome tool duplicato nel catalogo dello stesso backend")
 	ErrUnknownBackend    = errors.New("backend sconosciuto")
+	ErrPingUnsupported   = errors.New("ping non supportato dal backend o dal protocollo negoziato")
 )
 
 // ClientConfig raccoglie le opzioni di trasporto, sicurezza e timeout per la
@@ -306,6 +308,44 @@ func (c *Client) Wait() error {
 		return err
 	}
 	return session.Wait()
+}
+
+// ProtocolVersion restituisce la versione di protocollo MCP negoziata con il
+// backend, oppure "" se il client è chiuso o l'handshake non l'ha riportata.
+func (c *Client) ProtocolVersion() string {
+	session, err := c.activeSession()
+	if err != nil {
+		return ""
+	}
+	res := session.InitializeResult()
+	if res == nil {
+		return ""
+	}
+	return res.ProtocolVersion
+}
+
+// Ping invia un ping MCP leggero: verifica il trasporto senza leggere né validare
+// il catalogo tool. Se il backend (o l'SDK, sulle sessioni 2026-07-28+) risponde
+// "method not found", restituisce ErrPingUnsupported così il chiamante può
+// ripiegare su una sonda di trasporto. Il timeout è del chiamante (context).
+func (c *Client) Ping(ctx context.Context) error {
+	session, err := c.activeSession()
+	if err != nil {
+		return err
+	}
+	if err := session.Ping(ctx, nil); err != nil {
+		if isMethodNotFound(err) {
+			return fmt.Errorf("backend %q ping: %w: %w", c.cfg.BackendID, ErrPingUnsupported, err)
+		}
+		return fmt.Errorf("backend %q ping: %w", c.cfg.BackendID, err)
+	}
+	return nil
+}
+
+// isMethodNotFound riconosce l'errore JSON-RPC -32601.
+func isMethodNotFound(err error) bool {
+	var je *jsonrpc.Error
+	return errors.As(err, &je) && je.Code == jsonrpc.CodeMethodNotFound
 }
 
 // Close chiude in modo idempotente e thread-safe la sessione MCP col backend.
