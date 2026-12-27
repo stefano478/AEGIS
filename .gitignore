@@ -57,3 +57,4 @@ audit-data/
 *.blg
 *.fdb_latexmk
 *.fls
+*.egg-info/

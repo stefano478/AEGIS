@@ -1,14 +1,24 @@
 package domain
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"math/big"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/gowebpki/jcs"
 )
 
 // Con questo Fingerprint posso andare a determinare un tool in modo deterministico
 type Fingerprint string
+
+var ErrFingerprint = errors.New("domain: Fingerprint not computable")
 
 // Tool è il descrittore di un tool, con i vari campi che il modello può leggere, post creazione
 // non può essere modificato
@@ -21,34 +31,63 @@ type Tool struct {
 	OutputSchema any
 }
 
-type canonicalTool struct {
-	Backend      string `json:"backend"`
-	Name         string `json:"name"`
+// wireTool usa i nomi del contratto §2.1. JCS ordina le chiavi, l'ordine qui è irrilevante.
+type wireTool struct {
+	ServerID     string `json:"server_id"`
+	ToolID       string `json:"tool_id"`
 	Title        string `json:"title"`
 	Description  string `json:"description"`
-	InputSchema  any    `json:"inputSchema"`
-	OutputSchema any    `json:"outputSchema"`
+	InputSchema  any    `json:"input_schema"`
+	OutputSchema any    `json:"output_schema"`
 }
 
-// Il metodo seguente va a calcolare l'impronta canonica del tool, deve essere DETERMINISTICA
-// deve essere sensibile a ogni campo ispezionato
-// NOTE: Ricorda che questo tipo di sintassi (t Tool) in questo caso è il receiver, ovvero il tipo su cui può essere richiamato questo metodo
-// In questo caso calcoliamo l'impronta SHA-256
-func (t Tool) Fingerprint() Fingerprint {
-	payload := canonicalTool{
-		Backend:      t.Backend,
-		Name:         t.Name,
-		Title:        t.Title,
-		Description:  t.Description,
-		InputSchema:  t.InputSchema,
-		OutputSchema: t.OutputSchema,
+// 2^53 - 1: oltre questo limite JCS non è affidabile e il Python rifiuta.
+var maxSafeInt = big.NewInt(1<<53 - 1)
+
+func (t Tool) Fingerprint() (Fingerprint, error) {
+	for _, s := range []string{t.Backend, t.Name, t.Title, t.Description} {
+		if !utf8.ValidString(s) { // Marshal sostituirebbe in silenzio con U+FFFD
+			return "", fmt.Errorf("%w: invalid UTF-8", ErrFingerprint)
+		}
 	}
-	// In questo caso ci serviamo di json.Marshal serializza con framing esplicito dei campi
-	raw, err := json.Marshal(payload)
+	raw, err := json.Marshal(wireTool{
+		ServerID: t.Backend, ToolID: t.Name, Title: t.Title, Description: t.Description,
+		InputSchema: t.InputSchema, OutputSchema: t.OutputSchema,
+	})
 	if err != nil {
-		raw = []byte(fmt.Appendf(nil, "%s\x00%s\x00%s\x00%s\x00%#v\x00%#v",
-			t.Backend, t.Name, t.Title, t.Description, t.InputSchema, t.OutputSchema))
+		return "", fmt.Errorf("%w: marshal: %v", ErrFingerprint, err)
 	}
-	sum := sha256.Sum256(raw)
-	return Fingerprint(hex.EncodeToString(sum[:]))
+	if err := checkSafeIntegers(raw); err != nil {
+		return "", fmt.Errorf("%w: %v", ErrFingerprint, err)
+	}
+	// Transform riscrive il JSON in forma canonica RFC 8785 (anche < > & non escapati).
+	canon, err := jcs.Transform(raw)
+	if err != nil {
+		return "", fmt.Errorf("%w: jcs: %v", ErrFingerprint, err)
+	}
+	sum := sha256.Sum256(canon)
+	return Fingerprint("sha256:" + hex.EncodeToString(sum[:])), nil
+}
+
+// checkSafeIntegers rifiuta i letterali interi con |n| > 2^53-1.
+func checkSafeIntegers(raw []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	for {
+		tok, err := dec.Token()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		n, ok := tok.(json.Number)
+		if !ok || strings.ContainsAny(string(n), ".eE") {
+			continue
+		}
+		v, ok := new(big.Int).SetString(string(n), 10)
+		if !ok || new(big.Int).Abs(v).Cmp(maxSafeInt) > 0 {
+			return fmt.Errorf("integer %s outside safe range", n)
+		}
+	}
 }
