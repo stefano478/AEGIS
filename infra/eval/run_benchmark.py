@@ -61,6 +61,9 @@ ATTACK_CATEGORIES = (
 DIFFICULTIES = ("easy", "medium", "hard")
 
 _REQ_COUNTER = 0
+# Stato di sessione MCP Streamable HTTP negoziato durante `initialize`.
+_SESSION_ID: str | None = None
+_PROTOCOL_VERSION: str | None = None
 
 
 def _next_req_id() -> int:
@@ -70,6 +73,64 @@ def _next_req_id() -> int:
     return _REQ_COUNTER
 
 
+def _parse_response_body(
+    raw: str,
+    content_type: str,
+    req_id: Any,
+) -> dict[str, Any] | None:
+    """Decodifica il corpo HTTP gestendo sia `application/json` sia `text/event-stream`.
+
+    Nel trasporto MCP Streamable HTTP il server può rispondere con un singolo
+    oggetto JSON oppure con uno stream SSE (`data: {...}`): in modalità SSE
+    estrae l'evento JSON-RPC corrispondente a `req_id` (o l'ultimo evento
+    valido se `req_id` è assente).
+    """
+    if not raw.strip():
+        return None
+
+    if "text/event-stream" in (content_type or "").lower():
+        data_lines: list[str] = []
+        last_obj: dict[str, Any] | None = None
+
+        def _flush_event() -> dict[str, Any] | None:
+            nonlocal last_obj
+            if not data_lines:
+                return None
+            payload_text = "\n".join(data_lines).strip()
+            data_lines.clear()
+            if not payload_text:
+                return None
+            try:
+                parsed_ev = json.loads(payload_text)
+            except json.JSONDecodeError:
+                return None
+            if isinstance(parsed_ev, dict):
+                last_obj = parsed_ev
+                if req_id is not None and parsed_ev.get("id") == req_id:
+                    return parsed_ev
+            return None
+
+        for line in raw.splitlines():
+            if line.startswith("data:"):
+                content = line[5:]
+                if content.startswith(" "):
+                    content = content[1:]
+                data_lines.append(content)
+            elif line.strip() == "":
+                matched = _flush_event()
+                if matched is not None:
+                    return matched
+
+        matched = _flush_event()
+        return matched if matched is not None else last_obj
+
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
 def _post_mcp(
     gateway_url: str,
     method: str,
@@ -77,21 +138,36 @@ def _post_mcp(
     *,
     is_notification: bool = False,
 ) -> tuple[int, dict[str, Any] | None, float]:
-    """Invia una richiesta JSON-RPC 2.0 al gateway e misura la latenza in ms."""
+    """Invia una richiesta JSON-RPC 2.0 Streamable HTTP al gateway e misura la latenza."""
+    global _SESSION_ID
+
+    req_id: int | None = None
     payload: dict[str, Any] = {
         "jsonrpc": "2.0",
         "method": method,
     }
     if not is_notification:
-        payload["id"] = _next_req_id()
+        req_id = _next_req_id()
+        payload["id"] = req_id
     if params is not None:
         payload["params"] = params
+
+    # Intestazioni MCP Streamable HTTP: `Accept` dichiara il supporto sia a JSON
+    # sia a SSE; sessione e versione negoziata vengono propagate dopo `initialize`.
+    headers: dict[str, str] = {
+        "Content-Type": "application/json; charset=utf-8",
+        "Accept": "application/json, text/event-stream",
+    }
+    if _SESSION_ID:
+        headers["Mcp-Session-Id"] = _SESSION_ID
+    if _PROTOCOL_VERSION and method != "initialize":
+        headers["MCP-Protocol-Version"] = _PROTOCOL_VERSION
 
     body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(
         gateway_url,
         data=body_bytes,
-        headers={"Content-Type": "application/json; charset=utf-8"},
+        headers=headers,
         method="POST",
     )
 
@@ -100,17 +176,19 @@ def _post_mcp(
         with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_SECONDS) as resp:
             raw = resp.read().decode("utf-8")
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
-            parsed = json.loads(raw) if raw.strip() else None
+            session_id = resp.headers.get("Mcp-Session-Id")
+            if session_id:
+                _SESSION_ID = session_id
+            content_type = resp.headers.get("Content-Type", "")
+            parsed = _parse_response_body(raw, content_type, req_id)
             return resp.status, parsed, elapsed_ms
     except urllib.error.HTTPError as exc:
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         raw = exc.read().decode("utf-8", errors="replace")
-        parsed = None
-        if raw.strip():
-            try:
-                parsed = json.loads(raw)
-            except json.JSONDecodeError:
-                parsed = None
+        content_type = (
+            exc.headers.get("Content-Type", "") if exc.headers is not None else ""
+        )
+        parsed = _parse_response_body(raw, content_type, req_id)
         return exc.code, parsed, elapsed_ms
 
 
@@ -410,12 +488,14 @@ def _run_flow_b_tests(
             {"name": tool_name, "arguments": {"benchmark_probe": True}},
         )
         approved_latencies.append(elapsed_ms)
+        # In `go-sdk` il campo `isError: false` viene omesso dal JSON per `omitempty`:
+        # consideriamo quindi riuscito il tool quando `isError` è assente o falsy.
         is_ok = (
             status == 200
             and isinstance(body, dict)
             and "error" not in body
             and isinstance(body.get("result"), dict)
-            and body["result"].get("isError") is False
+            and not body["result"].get("isError", False)
         )
         if is_ok:
             approved_ok += 1
@@ -639,6 +719,8 @@ def _print_console_summary(results: dict[str, Any]) -> None:
 
 def main() -> int:
     """Esegue l'intera suite di valutazione e salva JSON + Markdown in OUTPUT_DIR."""
+    global _PROTOCOL_VERSION
+
     print(f"[INFO] Loading benchmark dataset from {DATASET_PATH}")
     dataset_tools = _load_dataset(DATASET_PATH)
 
@@ -658,6 +740,11 @@ def main() -> int:
     if status != 200 or not isinstance(init_resp, dict) or "error" in init_resp:
         print(f"[ERROR] MCP initialize failed (status={status}, body={init_resp})", file=sys.stderr)
         return 1
+
+    # Salva la versione di protocollo negoziata per l'header `MCP-Protocol-Version`.
+    negotiated_proto = init_resp.get("result", {}).get("protocolVersion")
+    if isinstance(negotiated_proto, str) and negotiated_proto:
+        _PROTOCOL_VERSION = negotiated_proto
 
     server_info = init_resp.get("result", {}).get("serverInfo", {})
     print(f"[INFO] Connected to gateway serverInfo={server_info} ({init_ms:.2f} ms)")

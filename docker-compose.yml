@@ -26,37 +26,43 @@
 
 services:
   # ---------------------------------------------------------------------------
-  # GATEWAY — Unico punto d'ingresso e mediazione (PEP: Policy Enforcement Point)
+  # GATEWAY — Gateway Go reale di Workstream 1 (PEP: Policy Enforcement Point)
   # ---------------------------------------------------------------------------
   gateway:
-    # STUB TEMPORANEO: mantiene vivo il container sulla porta 8080 durante i
-    # test infrastrutturali finché `gateway/cmd/gateway/main.go` non espone il
-    # server HTTP definitivo.
-    #
-    # COME SWITCHARE AL GATEWAY GO REALE:
-    # Sostituire il blocco `build` + `image` qui sotto con:
-    #   build:
-    #     context: ./gateway
-    #     dockerfile: Dockerfile
-    #   image: aegis-gateway:local
+    # Compila il binario Go multi-stage da `./gateway/Dockerfile`.
+    # Lo stub Python in `infra/stubs/gateway_stub/` resta disponibile nel
+    # repository come fallback diagnostico se necessario.
     build:
-      context: ./infra/stubs/gateway_stub
+      context: ./gateway
       dockerfile: Dockerfile
-    image: aegis-gateway-stub:local
+    image: aegis-gateway:local
 
     # È l'UNICO servizio pubblicato verso l'host: tutto il traffico esterno
     # deve transitare dalla porta 8080 del gateway.
     ports:
       - "8080:8080"
 
-    # Variabili d'ambiente allineate a `contracts/CONTRACT-v1.md`:
-    # il DNS interno di Docker risolve automaticamente i nomi dei servizi sugli
-    # IP delle rispettive reti (`control` e `backend`).
+    # Configurazione del Gateway Go allineata a `contracts/CONTRACT-v1.md`:
+    # il DNS interno di Docker risolve automaticamente i servizi sulle reti
+    # `backend` (`mcp-honest`, `mcp-poisoned`) e `control` (`detection`, `evaluator`).
     environment:
-      PORT: "8080"
-      DETECTOR_URL: "http://detection:8000"
-      EVALUATOR_URL: "http://evaluator:8002"
-      BACKEND_URLS: "http://mcp-honest:9001,http://mcp-poisoned:9002"
+      AEGIS_LISTEN_ADDR: "0.0.0.0:8080"
+      AEGIS_LOG_LEVEL: "info"
+      AEGIS_BACKENDS: "mcp-honest=http://mcp-honest:9001/mcp,mcp-poisoned=http://mcp-poisoned:9002/mcp"
+      AEGIS_DETECTOR_URL: "http://detection:8000"
+      AEGIS_POLICY_URL: "http://evaluator:8002"
+      AEGIS_EXPECTED_POLICY_ID: "aegis.tool_access"
+      AEGIS_EXPECTED_POLICY_VERSION: "1"
+      AEGIS_AUDIT_PATH: "/data/gateway-audit.jsonl"
+      AEGIS_DISABLE_STANDALONE_SSE: "true"
+      AEGIS_JSON_RESPONSE: "true"
+      AEGIS_BACKEND_STARTUP_TIMEOUT: "30s"
+      AEGIS_DETECTOR_STARTUP_TIMEOUT: "30s"
+
+    # Volume persistente dedicato all'audit JSONL del gateway (separato dal
+    # volume `evaluator_data` usato dall'Evaluator).
+    volumes:
+      - gateway_audit:/data
 
     # Il gateway è multi-homed: fa da ponte controllato tra `edge`, `backend`
     # e `control`, applicando mediazione completa su ogni richiesta.
@@ -79,14 +85,14 @@ services:
       mcp-poisoned:
         condition: service_healthy
 
-    # Healthcheck tramite stdlib Python (compatibile anche con il futuro switch
-    # sostituendolo con `wget -qO- http://127.0.0.1:8080/health` per Alpine Go).
+    # Healthcheck tramite `curl` installato nello stage runtime di Alpine;
+    # `start_period: 45s` copre l'handshake iniziale verso backend e detector.
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=2)"]
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:8080/health"]
       interval: 5s
       timeout: 3s
       retries: 5
-      start_period: 2s
+      start_period: 45s
 
     restart: unless-stopped
 
@@ -304,9 +310,12 @@ services:
       - edge
 
 # =============================================================================
-# VOLUMI NAMED — Persistenza dati del control plane
+# VOLUMI NAMED — Persistenza dati di gateway e control plane
 # =============================================================================
 volumes:
+  # Audit log JSONL persistente del Gateway Go (`/data/gateway-audit.jsonl`),
+  # tenuto separato dal volume `evaluator_data` dell'Evaluator.
+  gateway_audit:
   # Cache persistente per i modelli HuggingFace del servizio `detection`.
   hf_cache:
   # Storage persistente di `evaluator` (`/data/quarantine.db` e `/data/audit.jsonl`).
