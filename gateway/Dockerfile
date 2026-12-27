@@ -54,14 +54,16 @@ RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" \
 # garantire riproducibilità delle build nel tempo.
 FROM alpine:3.21 AS runtime
 
-# Installiamo i certificati CA (necessari se il gateway effettua chiamate HTTPS
-# verso backend/servizi esterni) e creiamo un utente non-root dedicato (`aegis`):
-# - -D        : nessuna password (login interattivo disabilitato)
-# - -H        : nessuna home directory superflua
-# - -u 10001  : UID numerico fisso > 10000 per evitare collisioni con utenti
-#               di sistema sull'host (principio del minimo privilegio).
+# Installiamo i certificati CA (necessari per connessioni TLS) e `curl` (usato
+# dall'healthcheck Docker e da `verify_isolation.sh`), creiamo l'utente non-root
+# dedicato `aegis` (UID 10001) e predisponiamo `/data` di proprietà di `aegis`:
+# quando Docker monta il volume named `gateway_audit:/data` la prima volta,
+# eredita i permessi di `/data` dall'immagine evitando `permission denied` sulla
+# scrittura di `AEGIS_AUDIT_PATH=/data/gateway-audit.jsonl`.
 RUN apk add --no-cache ca-certificates curl \
-    && adduser -D -H -u 10001 aegis
+    && adduser -D -H -u 10001 aegis \
+    && mkdir -p /data \
+    && chown -R 10001:10001 /data
 
 WORKDIR /app
 

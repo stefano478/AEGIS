@@ -1,0 +1,18 @@
+# =============================================================================
+# AEGIS Gateway — Esclusioni del contesto di build Docker (.dockerignore)
+#
+# Evita di inviare al daemon Docker file locali, log di audit e artefatti di
+# test/coverage non necessari alla compilazione del binario Go, mantenendo la
+# build rapida, pulita e con cache dei layer più stabile.
+# =============================================================================
+
+# Directory e file di audit generati in esecuzioni locali
+data/
+*.jsonl
+
+# Artefatti di test Go e copertura
+*.test
+coverage.*
+
+# Metadati di sistema locale
+.DS_Store
