@@ -177,9 +177,11 @@ services:
     restart: unless-stopped
 
   # Corregge in modo esplicito la proprietà del volume già esistente prima
-  # dell'avvio non-root dell'Evaluator.
+  # dell'avvio non-root dell'Evaluator. Usa `alpine:3.21` (immagine pubblica
+  # leggera) invece di `aegis-evaluator:local` così su un runner CI pulito non
+  # dipende da una build locale precedente né rischia un tentativo di pull fallito.
   evaluator-data-init:
-    image: aegis-evaluator:local
+    image: alpine:3.21
     entrypoint: ["sh", "-c", "chown -R 10001:10001 /data && chmod 0750 /data"]
     user: "0:0"
     volumes:

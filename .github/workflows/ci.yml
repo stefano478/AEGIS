@@ -3,11 +3,13 @@
 #
 # Esegue automaticamente su ogni push (su `main` e `feat/**`) e su ogni PR
 # verso `main`:
-#   - Job 1 (`gateway-go`)     : controllo statico (`go vet`) e build del Gateway Go.
-#   - Job 2 (`infra-and-eval`) : validazione Compose/Bash/dataset, avvio stack
-#                                containerizzato, verifica isolamento (25 check),
-#                                esecuzione dell'Evaluation Harness e upload del
-#                                report come artifact GitHub Actions.
+#   - Job 1 (`gateway-go`)                 : `go vet`, `go build` e `go test` sul Gateway Go.
+#   - Job 2 (`infra-and-eval`)             : validazione Compose/Bash/dataset, avvio stack
+#                                            containerizzato, verifica isolamento (25 check),
+#                                            esecuzione dell'Evaluation Harness e upload del
+#                                            report come artifact GitHub Actions.
+#   - Job 3 (`detection-pytest`)           : test unitari e contract test del Detection Service.
+#   - Job 4 (`security-components-pytest`) : test unitari e integrazione di policy/audit/quarantena.
 # =============================================================================
 
 name: AEGIS CI
@@ -135,11 +137,13 @@ jobs:
 
       # 5. Prepara i permessi della cartella host per l'utente non-root del
       #    container `eval-harness` (UID 10001) ed esegue il benchmark completo.
+      #    Il flag `--build` garantisce la build locale di `aegis-eval-harness:local`
+      #    anche su un runner CI completamente pulito, senza tentare alcun pull.
       - name: Run Evaluation Harness benchmark
         run: |
           mkdir -p infra/eval/results
           chmod 777 infra/eval/results
-          docker compose --profile eval run --rm eval-harness
+          docker compose --profile eval run --rm --build eval-harness
 
       # 6. Carica `results.json` e `report.md` come artifact scaricabile dalla run CI.
       - name: Upload evaluation benchmark report artifact
@@ -160,42 +164,56 @@ jobs:
         if: always()
         run: docker compose --profile test --profile eval down -v
 
-  # ===========================================================================
-  # JOB FUTURI — Unit/Contract test Python dopo il merge su `main`
-  #
-  # Appena i branch `detection/` (Workstream 2) e `security-components/`
-  # (Workstream 4: policy OPA, quarantena SQLite, audit JSONL) saranno mergiati
-  # su `main`, decommentare i due job sottostanti per eseguirli in parallelo:
-  #
-  # detection-pytest:
-  #   name: Detection Service (pytest)
-  #   runs-on: ubuntu-latest
-  #   defaults:
-  #     run:
-  #       working-directory: detection
-  #   steps:
-  #     - uses: actions/checkout@v4
-  #     - uses: actions/setup-python@v5
-  #       with:
-  #         python-version: "3.12"
-  #     - name: Install dependencies
-  #       run: pip install -e ".[dev]"
-  #     - name: Run pytest
-  #       run: pytest -v
-  #
-  # security-components-pytest:
-  #   name: Security Components (pytest)
-  #   runs-on: ubuntu-latest
-  #   defaults:
-  #     run:
-  #       working-directory: security-components
-  #   steps:
-  #     - uses: actions/checkout@v4
-  #     - uses: actions/setup-python@v5
-  #       with:
-  #         python-version: "3.12"
-  #     - name: Install dependencies
-  #       run: pip install -e ".[dev]"
-  #     - name: Run pytest
-  #       run: pytest -v
-  # ===========================================================================
+  # ---------------------------------------------------------------------------
+  # JOB 3 — Unit & contract test Python del Detection Service (Workstream 2)
+  # ---------------------------------------------------------------------------
+  detection-pytest:
+    name: Detection Service (pytest)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: detection
+    env:
+      # Mantiene disattivato lo smoke test sul modello ONNX reale in CI
+      # (evita download da HuggingFace; i test unit/API usano MockToolClassifier).
+      AEGIS_RUN_REAL_MODEL_SMOKE: "0"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -e ".[dev]"
+
+      - name: Run pytest
+        run: pytest -v
+
+  # ---------------------------------------------------------------------------
+  # JOB 4 — Unit & integration test di Security Components (Workstream 4)
+  # ---------------------------------------------------------------------------
+  security-components-pytest:
+    name: Security Components (pytest)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: security-components
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # Tutti i test unitari e d'integrazione mockano OPA (nessun container OPA
+      # esterno richiesto in questo job).
+      - name: Install dependencies
+        run: pip install -e ".[test]" pytest
+
+      - name: Run pytest
+        run: pytest -v
