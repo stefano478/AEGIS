@@ -100,61 +100,57 @@ services:
   # DETECTION — Servizio di classificazione dei tool descriptor (`control`:8000)
   # ---------------------------------------------------------------------------
   detection:
-    # STUB TEMPORANEO allineato a CONTRACT-v1.md §3 (`POST /v1/classify`,
-    # `GET /v1/version`, `GET /ready`, `GET /health`).
-    #
-    # COME SWITCHARE AL MODULO `detection/` REALE APPENA MERGIATO SU `main`:
-    # 1. Sostituire `build`/`image` e rimuovere `command`:
-    #      build:
-    #        context: ./detection
-    #        dockerfile: Dockerfile
-    #      image: aegis-detection:local
-    # 2. Abilitare il limite di memoria da 2 GB per contenere il modello ML:
-    #      mem_limit: 2g
-    #      deploy:
-    #        resources:
-    #          limits:
-    #            memory: 2g
-    # 3. Il volume `hf_cache:/cache/huggingface` è già predisposto per evitare
-    #    di riscaricare i pesi HuggingFace a ogni riavvio del container.
     build:
-      context: ./infra/stubs
+      context: ./detection
       dockerfile: Dockerfile
-    image: aegis-stubs:local
-    command: ["python", "-u", "/app/detector_stub.py"]
+    image: aegis-detection:local
     environment:
       AEGIS_DETECTION_PORT: "8000"
-      DETECTOR_VERSION: "stub-0.1.0"
-      # Directory di cache HuggingFace predisposta per il classificatore ML.
       HF_HOME: "/cache/huggingface"
+      AEGIS_HF_CACHE_DIR: "/cache/huggingface"
+      AEGIS_HF_LOCAL_ONLY: "true"
     volumes:
       - hf_cache:/cache/huggingface
     # Collegato SOLO alla rete `control` e senza `ports:` esposte.
     networks:
       - control
+    depends_on:
+      model-cache-init:
+        condition: service_completed_successfully
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)"]
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=2)"]
       interval: 5s
       timeout: 3s
-      retries: 5
-      start_period: 2s
+      retries: 12
+      start_period: 30s
     restart: unless-stopped
+
+  # Scarica solo gli artefatti configurati dal componente Detection, su una
+  # rete egress dedicata che non ha accesso a edge/backend/control.
+  model-cache-init:
+    build:
+      context: ./detection
+      dockerfile: Dockerfile
+    image: aegis-detection:local
+    entrypoint: ["python", "/app/infra/scripts/init_hf_cache.py"]
+    volumes:
+      - hf_cache:/cache/huggingface
+      - ./infra/scripts/init_hf_cache.py:/app/infra/scripts/init_hf_cache.py:ro
+    environment:
+      HF_HOME: "/cache/huggingface"
+      AEGIS_HF_CACHE_DIR: "/cache/huggingface"
+    networks:
+      - model_download
+    restart: "no"
 
   # ---------------------------------------------------------------------------
   # EVALUATOR — Orchestratore policy OPA, quarantena SQLite e audit JSONL (`control`:8002)
   # ---------------------------------------------------------------------------
   evaluator:
-    # STUB TEMPORANEO allineato a CONTRACT-v1.md §4 (`POST /v1/evaluate`).
-    #
-    # COME SWITCHARE AL MODULO `security-components/` REALE DOPO IL MERGE:
-    # Sostituire `build`/`image` (e rimuovere `command`) puntando al Dockerfile
-    # del servizio Evaluator in `security-components/`, mantenendo intatte le
-    # variabili `AEGIS_*` e il volume persistente `evaluator_data:/data`.
     build:
-      context: ./infra/stubs
+      context: ./security-components
       dockerfile: Dockerfile
-    image: aegis-stubs:local
-    command: ["python", "-u", "/app/evaluator_stub.py"]
+    image: aegis-evaluator:local
     environment:
       AEGIS_HTTP_PORT: "8002"
       AEGIS_OPA_URL: "http://opa:8181"
@@ -167,6 +163,8 @@ services:
     depends_on:
       opa:
         condition: service_healthy
+      evaluator-data-init:
+        condition: service_completed_successfully
     # Isolato esclusivamente nella rete `control`.
     networks:
       - control
@@ -177,6 +175,17 @@ services:
       retries: 5
       start_period: 2s
     restart: unless-stopped
+
+  # Corregge in modo esplicito la proprietà del volume già esistente prima
+  # dell'avvio non-root dell'Evaluator.
+  evaluator-data-init:
+    image: aegis-evaluator:local
+    entrypoint: ["sh", "-c", "chown -R 10001:10001 /data && chmod 0750 /data"]
+    user: "0:0"
+    volumes:
+      - evaluator_data:/data
+    networks: []
+    restart: "no"
 
   # ---------------------------------------------------------------------------
   # OPA — Open Policy Agent v1 reale (motore decisionale PDP su `control`:8181)
@@ -194,11 +203,7 @@ services:
       - "info"
       - "/policies/aegis.rego"
     volumes:
-      # Policy stub Rego v1 montata in sola lettura (`:ro`).
-      # COME SWITCHARE ALLA POLICY REALE DOPO IL MERGE DI `feat/policy-audit-quarantine`:
-      # Sostituire la sorgente del bind mount qui sotto con il file definitivo:
-      #   - ./security-components/src/aegis_security/policy/opa/policies/aegis.rego:/policies/aegis.rego:ro
-      - ./infra/stubs/aegis_stub.rego:/policies/aegis.rego:ro
+      - ./security-components/src/aegis_security/policy/opa/policies/aegis.rego:/policies/aegis.rego:ro
     # Isolato esclusivamente sulla rete `control` (nessuna porta pubblicata).
     networks:
       - control
@@ -341,3 +346,7 @@ networks:
   control:
     driver: bridge
     internal: true
+
+  # Rete egress usata solo dall'inizializzatore temporaneo della cache.
+  model_download:
+    driver: bridge
