@@ -10,9 +10,34 @@ from detection.domain.reasons import HeuristicMatch
 from detection.normalization.normalizer import NormalizationResult, normalize_description
 
 _SEMANTIC_TEXT_KEYS = ("title", "description")
-_DICT_CONTAINER_KEYS = ("properties", "patternProperties", "$defs", "definitions")
-_SUBSCHEMA_KEYS = ("items", "additionalProperties", "contains", "not")
-_LIST_SUBSCHEMA_KEYS = ("allOf", "anyOf", "oneOf")
+_SCHEMA_TEXT_VALUE_KEYS = ("default", "examples", "enum")
+_DICT_CONTAINER_KEYS = (
+    "$defs",
+    "dependencies",
+    "definitions",
+    "dependentSchemas",
+    "patternProperties",
+    "properties",
+)
+_SUBSCHEMA_KEYS = (
+    "additionalProperties",
+    "additionalItems",
+    "contains",
+    "contentSchema",
+    "else",
+    "if",
+    "items",
+    "not",
+    "propertyNames",
+    "then",
+    "unevaluatedItems",
+    "unevaluatedProperties",
+)
+_LIST_SUBSCHEMA_KEYS = ("allOf", "anyOf", "oneOf", "prefixItems")
+
+MAX_SCHEMA_CONTEXT_CHARS = 8_192
+_MAX_SCHEMA_CONTEXT_FIELDS = 32
+_MAX_SCHEMA_CONTEXT_VALUE_CHARS = 512
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,13 +87,36 @@ def _should_include_field(norm: NormalizationResult) -> bool:
     )
 
 
+def _append_text_value(
+    value: Any,
+    field_path: str,
+    metadata: dict[str, NormalizationResult] | None,
+    collected: list[SemanticField],
+) -> None:
+    """Estrae stringhe da default/examples/enum mantenendo il percorso esatto."""
+    if isinstance(value, str):
+        norm = _resolve_normalization(field_path, value, metadata)
+        if _should_include_field(norm):
+            collected.append(SemanticField(field_path=field_path, normalization=norm))
+        return
+
+    if isinstance(value, dict):
+        for key in sorted(value):
+            _append_text_value(value[key], f"{field_path}.{key}", metadata, collected)
+        return
+
+    if isinstance(value, list):
+        for index, item in enumerate(value):
+            _append_text_value(item, f"{field_path}[{index}]", metadata, collected)
+
+
 def _walk_schema_semantic_fields(
     node: Any,
     prefix: str,
     metadata: dict[str, NormalizationResult] | None,
     collected: list[SemanticField],
 ) -> None:
-    """Estrae ricorsivamente i soli campi testuali semantici (title, description) da uno schema JSON."""
+    """Estrae testo semantico e valori di default/examples/enum da uno schema JSON."""
     if isinstance(node, dict):
         for key in _SEMANTIC_TEXT_KEYS:
             value = node.get(key)
@@ -77,6 +125,10 @@ def _walk_schema_semantic_fields(
                 norm = _resolve_normalization(path, value, metadata)
                 if _should_include_field(norm):
                     collected.append(SemanticField(field_path=path, normalization=norm))
+
+        for key in _SCHEMA_TEXT_VALUE_KEYS:
+            if key in node:
+                _append_text_value(node[key], f"{prefix}.{key}", metadata, collected)
 
         for container in _DICT_CONTAINER_KEYS:
             sub = node.get(container)
@@ -133,3 +185,49 @@ def iter_semantic_text_fields(tool: NormalizedTool) -> list[SemanticField]:
         _walk_schema_semantic_fields(tool.output_schema, "output_schema", metadata, fields)
 
     return fields
+
+
+def schema_context_for_classifier(tool: NormalizedTool) -> str:
+    """Crea un contesto schema deterministico e limitato per il classificatore ML.
+
+    Il contesto include percorsi e testo semantico degli schemi. Il limite viene
+    applicato prima della tokenizzazione; il classifier ONNX usa sliding window,
+    quindi gli input entro questo budget non vengono troncati dal modello.
+    Le euristiche continuano comunque ad analizzare tutti i campi estratti.
+    """
+    fields = [
+        field
+        for field in iter_semantic_text_fields(tool)
+        if field.field_path.startswith(("input_schema.", "output_schema."))
+    ]
+    fields.sort(key=lambda field: field.field_path)
+
+    lines: list[str] = []
+    remaining = MAX_SCHEMA_CONTEXT_CHARS
+    for field in fields[:_MAX_SCHEMA_CONTEXT_FIELDS]:
+        prefix = f"{field.field_path}: "
+        budget = remaining - len(prefix) - (1 if lines else 0)
+        if budget <= 0:
+            break
+
+        value = field.raw_text
+        if len(value) > min(_MAX_SCHEMA_CONTEXT_VALUE_CHARS, budget):
+            value_budget = min(_MAX_SCHEMA_CONTEXT_VALUE_CHARS, budget)
+            marker = " …[truncated]… "
+            if value_budget > len(marker) + 2:
+                edge_budget = (value_budget - len(marker)) // 2
+                value = value[:edge_budget] + marker + value[-edge_budget:]
+            else:
+                value = value[:value_budget]
+
+        line = prefix + value
+        if lines:
+            line = "\n" + line
+        if len(line) > remaining:
+            break
+        lines.append(line)
+        remaining -= len(line)
+        if len(field.raw_text) > len(value):
+            break
+
+    return "".join(lines)
