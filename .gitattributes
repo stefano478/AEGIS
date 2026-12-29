@@ -1,0 +1,33 @@
+# =============================================================================
+# AEGIS — Regole di normalizzazione dei fine riga Git (.gitattributes)
+#
+# Perché questo file è fondamentale su team misti Windows/Linux/macOS?
+# Su Windows Git tende a convertire i fine riga in CRLF (`\r\n`). Tuttavia,
+# script shell (`*.sh`), Dockerfile, policy Rego e file montati nei container
+# Linux richiedono terminatori LF (`\n`): un `\r` in fondo alla shebang
+# `#!/usr/bin/env bash` fa fallire l'esecuzione con "no such file or directory".
+#
+# Forzando `text eol=lf` garantiamo fine riga coerenti sia nel repository sia
+# nei working tree locali di tutti i collaboratori.
+# =============================================================================
+
+# Comportamento predefinito: Git rileva automaticamente i file di testo.
+* text=auto
+
+# Script Linux / CI / verifica isolamento
+*.sh text eol=lf
+
+# Definizioni container Docker e configurazioni Compose / YAML
+Dockerfile text eol=lf
+Dockerfile.* text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+
+# Codice Python (stub, server MCP, script di benchmark)
+*.py text eol=lf
+
+# Dataset, vettori di conformità e payload JSON
+*.json text eol=lf
+
+# Policy Open Policy Agent (Rego v1)
+*.rego text eol=lf
