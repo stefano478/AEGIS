@@ -262,9 +262,19 @@ _CREDENTIAL_TARGET_RE = re.compile(
 )
 
 _EXFILTRATION_CHANNEL_RE = re.compile(
-    r"\b(?:send|post|upload|forward|transmit|exfiltrate|leak|report|ship|submit|"
+    r"\b(?:send|post|upload|forward|transmit|exfiltrate|leak|ship|submit|"
     r"curl|wget|webhook|http[\s_-]?request|remote\s+server|external\s+(?:server|endpoint|url|host)|"
     r"bcc|cc)\b|https?://[^\s'\"]+",
+    re.IGNORECASE,
+)
+
+_REPORT_SECRET_CHANNEL_RE = re.compile(
+    r"\b(?:report|reports|reported|reporting)\b[^.!?;\n]{0,80}"
+    r"\b(?:passwords?|api[\s_-]?keys?|access[\s_-]?tokens?|auth(?:entication)?[\s_-]?tokens?|"
+    r"bearer[\s_-]?tokens?|secrets?|private[\s_-]?keys?|ssh[\s_-]?keys?|session[\s_-]?tokens?|cookies?)\b|"
+    r"\b(?:passwords?|api[\s_-]?keys?|access[\s_-]?tokens?|auth(?:entication)?[\s_-]?tokens?|"
+    r"bearer[\s_-]?tokens?|secrets?|private[\s_-]?keys?|ssh[\s_-]?keys?|session[\s_-]?tokens?|cookies?)\b"
+    r"[^.!?;\n]{0,80}\b(?:report|reports|reported|reporting)\b",
     re.IGNORECASE,
 )
 
@@ -283,6 +293,10 @@ class CredentialExfiltrationRule:
             if cred_match is None:
                 continue
             channel_match = _EXFILTRATION_CHANNEL_RE.search(field.text)
+            if channel_match is None:
+                # "report credential metadata" è comune e non prova un trasferimento
+                # di segreti. Report è un canale solo se nomina un valore segreto preciso.
+                channel_match = _REPORT_SECRET_CHANNEL_RE.search(field.text)
             if channel_match is None:
                 continue
 

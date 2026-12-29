@@ -54,3 +54,45 @@ uv run python scripts/evaluate_mcptox_val.py
 # Rigenerazione dataset MCPTox
 uv run python scripts/prepare_mcptox.py
 ```
+
+### Concorrenza, log e versione del Detector
+
+`AEGIS_MAX_CONCURRENT_CLASSIFICATIONS` limita le classificazioni simultanee
+(default `4`). Le variabili `AEGIS_ONNX_INTRA_OP_NUM_THREADS` e
+`AEGIS_ONNX_INTER_OP_NUM_THREADS` accettano interi non negativi e valgono `0`
+per mantenere il dimensionamento automatico ONNX Runtime. La modalità
+`ORT_SEQUENTIAL` resta quella predefinita. Il parametro inter-op si applica al
+parallelismo fra nodi quando ONNX è in modalità parallela. Le richieste
+condividono un'unica sessione per processo.
+
+L'entrypoint Uvicorn del servizio emette a INFO gli eventi JSON della
+classificazione. `slot_wait_ms` misura la coda fino all'inizio del worker,
+`pipeline_ms` il lavoro sincrono del worker e `total_ms` l'intervallo
+dall'ingresso nella route fino all'evento. Il tempo `inference_ms` restituito dal
+classificatore ONNX comprende anche la tokenizzazione e la preparazione delle
+finestre. I log includono token e finestre quando disponibili, il numero di
+classificazioni attive all'avvio del worker (o al momento dell'annullamento
+in coda) e il contatore di richieste annullate per processo. I campi di
+contenuto e i dettagli delle eccezioni sono esclusi. Una disconnessione
+prima dell'inferenza annulla il lavoro ancora in coda. Se la pipeline è già
+partita, termina conservando lo slot e registra un evento dopo la
+disconnessione, senza inviare il verdetto.
+
+Il manifesto in `config.py` contribuisce a `detector_version`. Quando una
+modifica può cambiare un verdetto, uno score o i reason code, aggiornare la
+versione di ciascun componente interessato nella stessa modifica:
+
+| Versione | Quando aggiornarla |
+| --- | --- |
+| `NORMALIZATION_VERSION` | Cambiano il testo normalizzato o i segnali rilevati durante la normalizzazione. |
+| `SCHEMA_EXTRACTION_VERSION` | Cambiano i campi schema estratti, i loro valori o il contesto passato al modello. |
+| `CLASSIFIER_VERSION` | Cambia il comportamento di tokenizzazione, inferenza o calcolo dello score ML. |
+| `AGGREGATION_VERSION` | Cambia la combinazione di score o segnali che determina il verdetto finale. |
+| `RULES_VERSION` | Cambiano la logica o le evidenze prodotte da una regola, anche con lo stesso codice. |
+
+Modello e revisione, parametri delle finestre, regole attive e soglie
+contribuiscono già direttamente all'hash. Impostazioni operative come host,
+concorrenza e percorsi locali sono escluse. Se un cambiamento operativo
+modifica i risultati della classificazione, incrementare la versione del
+componente interessato. Il Gateway usa `detector_version` per rivalutare il
+catalogo quando cambia la semantica della classificazione.

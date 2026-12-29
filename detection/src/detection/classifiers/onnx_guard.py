@@ -28,6 +28,8 @@ class OnnxPromptInjectionClassifier:
         threshold: float = 0.50,
         cache_dir: str | None = None,
         local_files_only: bool = False,
+        intra_op_num_threads: int = 0,
+        inter_op_num_threads: int = 0,
     ) -> None:
         if max_length < 8:
             raise ValueError("max_length deve essere >= 8")
@@ -41,6 +43,8 @@ class OnnxPromptInjectionClassifier:
         self._threshold = threshold
         self._cache_dir = cache_dir
         self._local_files_only = local_files_only
+        self._intra_op_num_threads = intra_op_num_threads
+        self._inter_op_num_threads = inter_op_num_threads
 
         self._tokenizer: Any = None
         self._session: Any = None
@@ -81,6 +85,8 @@ class OnnxPromptInjectionClassifier:
             self._tokenizer = raw_tok.compile() if hasattr(raw_tok, "compile") else raw_tok
 
             sess_opts = ort.SessionOptions()
+            sess_opts.intra_op_num_threads = self._intra_op_num_threads
+            sess_opts.inter_op_num_threads = self._inter_op_num_threads
             self._session = ort.InferenceSession(
                 model_path,
                 sess_options=sess_opts,

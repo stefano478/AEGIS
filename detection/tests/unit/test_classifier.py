@@ -39,6 +39,22 @@ class _FakeSession:
         return [np.array([self._logits[idx]], dtype=np.float32)]
 
 
+class _WindowCaptureSession(_FakeSession):
+    def __init__(self) -> None:
+        super().__init__([[3.0, -3.0]])
+        self.windows: list[list[int]] = []
+
+    def run(self, _outputs: object, feed: dict[str, np.ndarray]) -> list[np.ndarray]:
+        self.windows.append(feed["input_ids"][0].tolist())
+        return super().run(_outputs, feed)
+
+
+class _CharacterTokenizer:
+    def encode(self, text: str) -> SimpleNamespace:
+        ids = [ord(char) for char in text]
+        return SimpleNamespace(ids=ids, attention_mask=[1] * len(ids))
+
+
 class TestMockClassifierAndContract(unittest.TestCase):
     def test_protocol_and_safe_vs_injection(self) -> None:
         safe_clf = MockToolClassifier(fixed_score=0.04)
@@ -93,6 +109,27 @@ class TestOnnxClassifierOffline(unittest.TestCase):
         self.assertEqual(long_res.label, "INJECTION")
         self.assertGreater(long_res.injection_score, 0.95)
         self.assertGreater(long_res.metadata["windows"], 1)
+
+    def test_long_input_keeps_schema_context_in_sliding_windows(self) -> None:
+        clf = OnnxPromptInjectionClassifier(max_length=32, window_stride=8, threshold=0.50)
+        session = _WindowCaptureSession()
+        clf._tokenizer = _CharacterTokenizer()
+        clf._session = session
+        clf._input_names = ("input_ids", "attention_mask")
+        clf._ready = True
+
+        schema_marker = "SCHEMA"
+        result = clf.classify_text("long original description " * 20 + schema_marker)
+
+        self.assertGreater(result.metadata["windows"], 1)
+        self.assertTrue(all(len(window) <= 32 for window in session.windows))
+        marker_ids = [ord(char) for char in schema_marker]
+        self.assertTrue(
+            any(
+                any(window[i : i + len(marker_ids)] == marker_ids for i in range(len(window)))
+                for window in session.windows
+            )
+        )
 
 
 class TestDetectorVersioning(unittest.TestCase):
