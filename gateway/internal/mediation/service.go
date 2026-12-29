@@ -22,6 +22,7 @@ const (
 	reasonFingerprintMismatch  = "fingerprint_mismatch"
 	reasonPolicyAllowedUnknown = "policy_allowed_unknown_verdict"
 	reasonCatalogStale         = "catalog_stale"
+	reasonDiscoveryFailed      = "discovery_failed"
 )
 
 // Deps raccoglie tutte le porte (Clean Architecture / dependency injection) su cui
@@ -337,6 +338,16 @@ func (s *Service) evaluate(ctx context.Context, t domain.Tool) evalResult {
 //  5. persiste obbligatoriamente AuditCallAllowed (fail-closed) prima di restituire
 //     il tool approvato al chiamante per l'inoltro tramite Forwarder.
 func (s *Service) AuthorizeCall(ctx context.Context, meta CallMeta, name string) (domain.Tool, error) {
+	return s.AuthorizeCallWithDetectorCheck(ctx, meta, name, nil)
+}
+
+// AuthorizeCallWithDetectorCheck integra la verifica locale di Detection nel
+// Flusso B. check deve eseguire solo operazioni in memoria.
+func (s *Service) AuthorizeCallWithDetectorCheck(ctx context.Context, meta CallMeta, name string, check func() error) (domain.Tool, error) {
+	denyDetector := func(entry RegistryEntry, liveFP domain.Fingerprint, err error) (domain.Tool, error) {
+		s.recordCallDenied(ctx, meta, entry.Backend, name, entry.Fingerprint, liveFP, preconditionFailureReason(err), err)
+		return domain.Tool{}, fmt.Errorf("%w: %w", ErrToolBlocked, err)
+	}
 	if name == "" {
 		s.recordCallDenied(ctx, meta, "", name, "", "", ReasonInvalidName, nil)
 		return domain.Tool{}, fmt.Errorf("%w: %s", ErrToolBlocked, ReasonInvalidName)
@@ -344,6 +355,11 @@ func (s *Service) AuthorizeCall(ctx context.Context, meta CallMeta, name string)
 
 	// 1) Controllo allowlist / registro.
 	entry, ok := s.Registry.Lookup(name)
+	if check != nil {
+		if err := check(); err != nil {
+			return denyDetector(entry, "", err)
+		}
+	}
 	if !ok {
 		s.recordCallDenied(ctx, meta, "", name, "", "", ReasonNotInRegistry, nil)
 		return domain.Tool{}, fmt.Errorf("%w: %w", ErrToolBlocked, ErrNotInRegistry)
@@ -355,6 +371,11 @@ func (s *Service) AuthorizeCall(ctx context.Context, meta CallMeta, name string)
 	liveTools, err := s.Backend.ListTools(vctx)
 	cancel()
 	if err != nil {
+		if check != nil {
+			if checkErr := check(); checkErr != nil {
+				return denyDetector(entry, "", errors.Join(checkErr, err))
+			}
+		}
 		s.recordCallDenied(ctx, meta, entry.Backend, name, entry.Fingerprint, "", ReasonBackendError, err)
 		return domain.Tool{}, fmt.Errorf("authorize backend list: %w", err)
 	}
@@ -402,6 +423,15 @@ func (s *Service) AuthorizeCall(ctx context.Context, meta CallMeta, name string)
 	// 4) Ricontrollo anti-race: se durante ListTools il tool è stato revocato o
 	// rimpiazzato da una diversa impronta, rifiutiamo fail-closed.
 	cur, stillOK := s.Registry.Lookup(name)
+	// Il ricontrollo del Registry è il punto di ammissione locale, a condizione
+	// che la verifica iniziale sia ancora valida qui. La verifica copre così
+	// tutta la lettura del catalogo e il confronto delle impronte. L'inoltro
+	// dipende quindi dalla persistenza obbligatoria di call_allowed.
+	if check != nil {
+		if err := check(); err != nil {
+			return denyDetector(entry, liveFP, err)
+		}
+	}
 	if !stillOK {
 		s.recordCallDenied(ctx, meta, entry.Backend, name, entry.Fingerprint, liveFP, ReasonNotInRegistry, nil)
 		return domain.Tool{}, fmt.Errorf("%w: %w", ErrToolBlocked, ErrNotInRegistry)
@@ -567,5 +597,22 @@ func detectorFailureReason(err error) string {
 		return ReasonDetectorInvalidResponse
 	default:
 		return ReasonDetectorError
+	}
+}
+
+func preconditionFailureReason(err error) string {
+	switch {
+	case errors.Is(err, ErrDetectorAuthorizationStale):
+		return ReasonDetectorAuthorizationStale
+	case errors.Is(err, ErrDetectorVersionUnverified):
+		return ReasonDetectorVersionUnverified
+	case errors.Is(err, ErrDetectorRefresh):
+		return detectorFailureReason(err)
+	case errors.Is(err, ErrCatalogStale):
+		return reasonCatalogStale
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		return reasonCanceled
+	default:
+		return reasonDiscoveryFailed
 	}
 }

@@ -64,6 +64,17 @@ type Client struct {
 	version atomic.Pointer[string]
 }
 
+// VersionSnapshot identifica una versione osservata localmente. Due snapshot
+// differiscono anche dopo una transizione A → B → A.
+type VersionSnapshot struct {
+	value *string
+}
+
+// VersionSnapshot restituisce l'identità in memoria della versione corrente.
+func (c *Client) VersionSnapshot() VersionSnapshot {
+	return VersionSnapshot{value: c.version.Load()}
+}
+
 // Verifica a compile-time che *Client soddisfi la porta: se la porta cambia e l'adapter
 // non viene aggiornato, la compilazione fallisce qui e non a runtime.
 var _ mediation.Detector = (*Client)(nil)
@@ -234,6 +245,10 @@ func (c *Client) fetchVersion(ctx context.Context) (string, error) {
 		return "", err
 	}
 	if status != http.StatusOK {
+		switch status {
+		case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+			return "", fmt.Errorf("%w: HTTP %d", mediation.ErrDetectorUnavailable, status)
+		}
 		return "", fmt.Errorf("HTTP %d", status)
 	}
 	var r struct {

@@ -191,6 +191,7 @@ type fakeBackendOpts struct {
 	duplicateTools  bool // se true, tools/list risponde con due tool omonimi
 	onAttempt       func(attempt int)
 	toolCallCounter *atomic.Int32
+	callTool        mcp.ToolHandler
 }
 
 type fakeMCPBackend struct {
@@ -219,12 +220,17 @@ func newFakeMCPBackend(t *testing.T, id string, opts fakeBackendOpts) *fakeMCPBa
 			Tools: &mcp.ToolCapabilities{ListChanged: false},
 		},
 	})
-	if opts.toolCallCounter != nil {
+	if opts.toolCallCounter != nil || opts.callTool != nil {
 		mcpSrv.AddTool(&mcp.Tool{
 			Name: "read_data", Title: "Read data", Description: "Read test data",
 			InputSchema: json.RawMessage(`{"type":"object"}`),
-		}, func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-			opts.toolCallCounter.Add(1)
+		}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			if opts.toolCallCounter != nil {
+				opts.toolCallCounter.Add(1)
+			}
+			if opts.callTool != nil {
+				return opts.callTool(ctx, req)
+			}
 			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "backend invoked"}}}, nil
 		})
 	}
@@ -1218,10 +1224,16 @@ func TestRun_InvalidCatalogDoesNotTriggerProbeDisconnect(t *testing.T) {
 type detectorRefreshTestBackend struct {
 	tools     []domain.Tool
 	listCalls atomic.Int32
+	onList    func(context.Context) error
 }
 
-func (b *detectorRefreshTestBackend) ListTools(context.Context) ([]domain.Tool, error) {
+func (b *detectorRefreshTestBackend) ListTools(ctx context.Context) ([]domain.Tool, error) {
 	b.listCalls.Add(1)
+	if b.onList != nil {
+		if err := b.onList(ctx); err != nil {
+			return nil, err
+		}
+	}
 	return slices.Clone(b.tools), nil
 }
 
@@ -1233,24 +1245,58 @@ func (p *detectorRefreshTestPolicy) Decide(_ context.Context, tool domain.Tool, 
 	return domain.PolicyOutcome{Decision: domain.Allow, Fingerprint: fp, PolicyID: "test", PolicyVersion: "1"}, err
 }
 
-type detectorRefreshTestAudit struct{}
+type detectorRefreshTestAudit struct {
+	mu       sync.Mutex
+	events   []mediation.AuditEvent
+	outcomes chan mediation.AuditEvent
+	onRecord func(context.Context, mediation.AuditEvent) error
+}
 
-func (detectorRefreshTestAudit) Record(context.Context, mediation.AuditEvent) error { return nil }
+func (a *detectorRefreshTestAudit) Record(ctx context.Context, event mediation.AuditEvent) error {
+	if a.onRecord != nil {
+		if err := a.onRecord(ctx, event); err != nil {
+			return err
+		}
+	}
+	a.mu.Lock()
+	a.events = append(a.events, event)
+	a.mu.Unlock()
+	if event.EventType == mediation.AuditCallOutcome {
+		a.outcomes <- event
+	}
+	return nil
+}
+
+func (a *detectorRefreshTestAudit) callDecisions() []mediation.AuditEvent {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	var decisions []mediation.AuditEvent
+	for _, event := range a.events {
+		if event.EventType == mediation.AuditCallDenied || event.EventType == mediation.AuditCallAllowed {
+			decisions = append(decisions, event)
+		}
+	}
+	return decisions
+}
 
 type detectorRefreshFixture struct {
-	bridge        *refreshingBridge
-	backend       *detectorRefreshTestBackend
-	policy        *detectorRefreshTestPolicy
-	available     atomic.Bool
-	version       atomic.Value
-	classifyCalls atomic.Int32
+	bridge          *refreshingBridge
+	backend         *detectorRefreshTestBackend
+	policy          *detectorRefreshTestPolicy
+	audit           *detectorRefreshTestAudit
+	available       atomic.Bool
+	refreshStatus   atomic.Int32
+	version         atomic.Value
+	classifyVersion atomic.Value
+	classifyCalls   atomic.Int32
 }
 
 func newDetectorRefreshFixture(t *testing.T) *detectorRefreshFixture {
 	t.Helper()
 	f := &detectorRefreshFixture{
-		backend: &detectorRefreshTestBackend{tools: []domain.Tool{{Backend: "mcp-test", Name: "read_data", Description: "Read test data"}}},
+		backend: &detectorRefreshTestBackend{tools: []domain.Tool{bridgeTool("mcp-test", "read_data")}},
 		policy:  &detectorRefreshTestPolicy{},
+		audit:   &detectorRefreshTestAudit{outcomes: make(chan mediation.AuditEvent, 4)},
 	}
 	f.version.Store("det-1")
 	f.available.Store(true)
@@ -1261,10 +1307,18 @@ func newDetectorRefreshFixture(t *testing.T) *detectorRefreshFixture {
 		}
 		switch r.URL.Path {
 		case "/v1/version":
+			if status := f.refreshStatus.Load(); status != 0 {
+				http.Error(w, "version failed", int(status))
+				return
+			}
 			_, _ = fmt.Fprintf(w, `{"detector_version":%q}`, f.version.Load().(string))
 		case "/v1/classify":
 			f.classifyCalls.Add(1)
-			_, _ = fmt.Fprintf(w, `{"schema_version":1,"verdict":{"label":"BENIGN","score":0.1,"reason_codes":[],"detector_version":%q}}`, f.version.Load().(string))
+			version := f.version.Load()
+			if override := f.classifyVersion.Load(); override != nil {
+				version = override
+			}
+			_, _ = fmt.Fprintf(w, `{"schema_version":1,"verdict":{"label":"BENIGN","score":0.1,"reason_codes":[],"detector_version":%q}}`, version)
 		default:
 			http.NotFound(w, r)
 		}
@@ -1280,23 +1334,26 @@ func newDetectorRefreshFixture(t *testing.T) *detectorRefreshFixture {
 	registry := mediation.NewRegistry()
 	svc, err := mediation.New(mediation.Deps{
 		Backend: f.backend, Detector: detector, Policy: f.policy,
-		Cache: cacheadapter.New(32, time.Minute), Audit: detectorRefreshTestAudit{},
+		Cache: cacheadapter.New(32, time.Minute), Audit: f.audit,
 		Registry: registry, Log: slog.New(slog.DiscardHandler),
-	}, time.Second, time.Second, time.Second, 2)
+	}, time.Second, time.Second, 5*time.Second, 2)
 	if err != nil {
 		t.Fatalf("initialize mediation service: %v", err)
 	}
 	f.bridge = &refreshingBridge{
 		mediationBridge: &mediationBridge{svc: svc}, detector: detector,
 		refreshTimeout: time.Second, registry: registry, ttl: time.Minute,
-		verifiedDetectorVersion: detector.Version(),
 	}
 	return f
 }
 
 func TestRefreshingBridge_DetectorUnavailableBlocksCachedAllowAndAuthorization(t *testing.T) {
 	f := newDetectorRefreshFixture(t)
-	meta := mcpadapter.RequestMeta{}
+	meta := mcpadapter.RequestMeta{
+		RequestID: "req-outage", ProtocolVersion: "test-protocol",
+		ClientName: "test-client", ClientVersion: "1.2.3",
+		ArgsSHA256: "sha256:test", ArgsBytes: 2,
+	}
 	tools, err := f.bridge.ListApprovedTools(context.Background(), meta)
 	if err != nil || len(tools) != 1 {
 		t.Fatalf("initial discovery: tools=%d err=%v", len(tools), err)
@@ -1313,8 +1370,15 @@ func TestRefreshingBridge_DetectorUnavailableBlocksCachedAllowAndAuthorization(t
 	if _, err := f.bridge.ListApprovedTools(context.Background(), meta); err == nil {
 		t.Fatal("cached tool list was returned while detector version was unavailable")
 	}
-	if _, err := f.bridge.AuthorizeCall(context.Background(), meta, "read_data"); err == nil {
-		t.Fatal("authorization succeeded while detector version was unavailable")
+	if _, err := f.bridge.AuthorizeCall(context.Background(), meta, "read_data"); !errors.Is(err, mcpadapter.ErrToolBlocked) ||
+		!errors.Is(err, mediation.ErrToolBlocked) || !errors.Is(err, mediation.ErrDetectorUnavailable) {
+		t.Fatalf("authorization error = %v, want both ErrToolBlocked sentinels and ErrDetectorUnavailable", err)
+	}
+	denied := assertOnlyCallDenied(t, f.audit, mediation.ReasonDetectorUnavailable)
+	if denied.RequestID != meta.RequestID || denied.ProtocolVersion != meta.ProtocolVersion ||
+		denied.ClientName != meta.ClientName || denied.ClientVersion != meta.ClientVersion ||
+		denied.ArgsSHA256 != meta.ArgsSHA256 || denied.ArgsBytes != meta.ArgsBytes || denied.Error == "" {
+		t.Fatalf("call_denied lost request metadata or error: %+v", denied)
 	}
 	if got := f.backend.listCalls.Load(); got != backendLists {
 		t.Fatalf("backend received authorization-time list after refresh failure: calls=%d want=%d", got, backendLists)
@@ -1340,7 +1404,6 @@ func TestRefreshingBridge_RestoresAuthorizationAfterDetectorReturns(t *testing.T
 	if err != nil || tool.Name != "read_data" {
 		t.Fatalf("authorization after detector recovery: tool=%q err=%v", tool.Name, err)
 	}
-	f.bridge.RecordCallOutcome(context.Background(), meta, tool, "test", 0, nil)
 }
 
 func TestRefreshingBridge_DetectorVersionChangeReclassifiesBeforeAuthorization(t *testing.T) {
@@ -1364,7 +1427,6 @@ func TestRefreshingBridge_DetectorVersionChangeReclassifiesBeforeAuthorization(t
 	if got := f.policy.calls.Load(); got != 2 {
 		t.Fatalf("policy calls after detector version change = %d, want 2", got)
 	}
-	f.bridge.RecordCallOutcome(context.Background(), meta, tool, "test", 0, nil)
 }
 
 func TestRunWithListener_DetectorUnavailableAtStartupDoesNotConnectBackends(t *testing.T) {
@@ -1448,8 +1510,8 @@ func TestMCPToolsCall_DetectorOutageDoesNotForwardToBackend(t *testing.T) {
 	result, callErr := session.CallTool(ctx, &mcp.CallToolParams{
 		Name: "read_data", Arguments: map[string]any{},
 	})
-	if callErr == nil {
-		t.Fatalf("tools/call unexpectedly succeeded with result %+v", result)
+	if callErr == nil || !strings.Contains(callErr.Error(), "bloccato dal gateway") {
+		t.Fatalf("tools/call = (%+v, %v), want blocked RPC error", result, callErr)
 	}
 	if result != nil {
 		t.Fatalf("tools/call returned a result despite authorization failure: %+v", result)

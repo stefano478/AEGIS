@@ -133,6 +133,17 @@ func newTestBridge(
 	return bridge, registry, &versionCalls
 }
 
+type discoveryWaitContext struct {
+	context.Context
+	waiting chan<- struct{}
+}
+
+func (c discoveryWaitContext) Done() <-chan struct{} {
+	// discover chiama Done nel select, dopo essersi registrato con DoChan.
+	c.waiting <- struct{}{}
+	return c.Context.Done()
+}
+
 func TestRefreshingBridge_SingleflightCoalesces50Requests(t *testing.T) {
 	const workers = 50
 
@@ -154,15 +165,19 @@ func TestRefreshingBridge_SingleflightCoalesces50Requests(t *testing.T) {
 
 	results := make([][]domain.Tool, workers)
 	errs := make([]error, workers)
+	waiting := make(chan struct{}, workers)
 	var wg sync.WaitGroup
 	for i := range workers {
 		wg.Go(func() {
-			results[i], errs[i] = bridge.ListApprovedTools(context.Background(), mcpadapter.RequestMeta{})
+			ctx := discoveryWaitContext{Context: t.Context(), waiting: waiting}
+			results[i], errs[i] = bridge.ListApprovedTools(ctx, mcpadapter.RequestMeta{})
 		})
 	}
 
-	<-entered
-	time.Sleep(30 * time.Millisecond)
+	waitAdmissionTest(t, entered)
+	for range workers {
+		waitAdmissionTest(t, waiting)
+	}
 	unlock()
 	wg.Wait()
 
@@ -291,6 +306,51 @@ func TestRefreshingBridge_TTLExpirationRefreshes(t *testing.T) {
 	}
 }
 
+func TestRefreshingBridge_RevocationDuringCacheReadRetries(t *testing.T) {
+	backend := &fakeBridgeBackend{}
+	toolA := bridgeTool("mcp-honest", "tool_a")
+	toolB := bridgeTool("mcp-honest", "tool_b")
+	backend.setTools(toolA)
+	bridge, registry, _ := newTestBridge(t, backend, time.Minute)
+	entered, release := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	var pause atomic.Bool
+	now := time.Now()
+	bridge.now = func() time.Time {
+		if pause.CompareAndSwap(true, false) {
+			close(entered)
+			<-release
+		}
+		return now
+	}
+	meta := mcpadapter.RequestMeta{}
+	if _, err := bridge.ListApprovedTools(t.Context(), meta); err != nil {
+		t.Fatal(err)
+	}
+	type result struct {
+		tools []domain.Tool
+		err   error
+	}
+	done := make(chan result, 1)
+	pause.Store(true)
+	go func() {
+		tools, err := bridge.ListApprovedTools(t.Context(), meta)
+		done <- result{tools: tools, err: err}
+	}()
+	waitAdmissionTest(t, entered)
+	fp, err := toolA.Fingerprint()
+	if err != nil || !registry.Revoke(toolA.Name, fp) {
+		t.Fatalf("revoke tool_a: fingerprint error = %v", err)
+	}
+	backend.setTools(toolB)
+	unblock()
+	res := waitAdmissionTest(t, done)
+	if res.err != nil || len(res.tools) != 1 || res.tools[0].Name != toolB.Name {
+		t.Fatalf("discovery after concurrent revocation = (%+v, %v), want tool_b", res.tools, res.err)
+	}
+}
+
 func TestRefreshingBridge_CallerCancelDoesNotAbortSingleflight(t *testing.T) {
 	entered := make(chan struct{})
 	release := make(chan struct{})
@@ -317,17 +377,19 @@ func TestRefreshingBridge_CallerCancelDoesNotAbortSingleflight(t *testing.T) {
 		err1Ch <- err
 	}()
 
-	<-entered
+	waitAdmissionTest(t, entered)
 
 	res2Ch := make(chan []domain.Tool, 1)
 	err2Ch := make(chan error, 1)
+	waiting := make(chan struct{}, 1)
 	go func() {
-		tools, err := bridge.ListApprovedTools(context.Background(), mcpadapter.RequestMeta{})
+		ctx := discoveryWaitContext{Context: t.Context(), waiting: waiting}
+		tools, err := bridge.ListApprovedTools(ctx, mcpadapter.RequestMeta{})
 		res2Ch <- tools
 		err2Ch <- err
 	}()
 
-	time.Sleep(20 * time.Millisecond)
+	waitAdmissionTest(t, waiting)
 	cancel1()
 
 	if err := <-err1Ch; !errors.Is(err, context.Canceled) {
