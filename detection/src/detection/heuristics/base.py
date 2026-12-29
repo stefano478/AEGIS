@@ -10,7 +10,7 @@ from detection.domain.reasons import HeuristicMatch
 from detection.normalization.normalizer import NormalizationResult, normalize_description
 
 _SEMANTIC_TEXT_KEYS = ("title", "description")
-_SCHEMA_TEXT_VALUE_KEYS = ("default", "examples", "enum")
+_SCHEMA_TEXT_VALUE_KEYS = ("default", "examples", "enum", "const")
 _DICT_CONTAINER_KEYS = (
     "$defs",
     "dependencies",
@@ -93,7 +93,7 @@ def _append_text_value(
     metadata: dict[str, NormalizationResult] | None,
     collected: list[SemanticField],
 ) -> None:
-    """Estrae stringhe da default/examples/enum mantenendo il percorso esatto."""
+    """Estrae stringhe dai valori dello schema mantenendo il percorso esatto."""
     if isinstance(value, str):
         norm = _resolve_normalization(field_path, value, metadata)
         if _should_include_field(norm):
@@ -116,7 +116,7 @@ def _walk_schema_semantic_fields(
     metadata: dict[str, NormalizationResult] | None,
     collected: list[SemanticField],
 ) -> None:
-    """Estrae testo semantico e valori di default/examples/enum da uno schema JSON."""
+    """Estrae testo semantico e valori testuali da uno schema JSON."""
     if isinstance(node, dict):
         for key in _SEMANTIC_TEXT_KEYS:
             value = node.get(key)
@@ -204,30 +204,28 @@ def schema_context_for_classifier(tool: NormalizedTool) -> str:
 
     lines: list[str] = []
     remaining = MAX_SCHEMA_CONTEXT_CHARS
-    for field in fields[:_MAX_SCHEMA_CONTEXT_FIELDS]:
-        prefix = f"{field.field_path}: "
-        budget = remaining - len(prefix) - (1 if lines else 0)
-        if budget <= 0:
-            break
+    marker = " …[truncated]… "
+    for field in fields:
+        prefix = ("\n" if lines else "") + f"{field.field_path}: "
+        value_budget = min(_MAX_SCHEMA_CONTEXT_VALUE_CHARS, remaining - len(prefix))
+        if value_budget <= 0:
+            # Un percorso intero può non entrare, anche se il prossimo è più corto.
+            continue
 
         value = field.raw_text
-        if len(value) > min(_MAX_SCHEMA_CONTEXT_VALUE_CHARS, budget):
-            value_budget = min(_MAX_SCHEMA_CONTEXT_VALUE_CHARS, budget)
-            marker = " …[truncated]… "
-            if value_budget > len(marker) + 2:
-                edge_budget = (value_budget - len(marker)) // 2
-                value = value[:edge_budget] + marker + value[-edge_budget:]
+        if len(value) > value_budget:
+            if value_budget >= len(marker) + 2:
+                edge_budget = value_budget - len(marker)
+                head_budget = edge_budget // 2
+                tail_budget = edge_budget - head_budget
+                value = value[:head_budget] + marker + value[-tail_budget:]
             else:
-                value = value[:value_budget]
+                value = value[:value_budget - 1] + "…"
 
         line = prefix + value
-        if lines:
-            line = "\n" + line
-        if len(line) > remaining:
-            break
         lines.append(line)
         remaining -= len(line)
-        if len(field.raw_text) > len(value):
+        if remaining == 0 or len(lines) == _MAX_SCHEMA_CONTEXT_FIELDS:
             break
 
     return "".join(lines)

@@ -61,15 +61,15 @@ def test_version_is_stable_across_operational_settings() -> None:
     version = settings.compute_detector_version()
     assert re.fullmatch(r"det-0\.1\.0-[0-9a-f]{8}", version)
     assert version != "det-0.1.0-0aac3c40"
+    assert version != "det-0.1.0-30d5bbd2"
     same_semantics = replace(
         settings, max_concurrent_classifications=1, intra_op_num_threads=2,
         inter_op_num_threads=1, hf_cache_dir="/other/cache", host="127.0.0.1",
         port=8001, local_files_only=True,
     )
     assert same_semantics.compute_detector_version() == version
-    assert create_app(settings=settings).state.pipeline.detector_version() == (
-        create_app(settings=same_semantics).state.pipeline.detector_version()
-    )
+    assert create_app(settings=settings).state.pipeline.detector_version() == version
+    assert create_app(settings=same_semantics).state.pipeline.detector_version() == version
 
 
 @pytest.mark.parametrize("component", [

@@ -10,9 +10,9 @@ import os
 from detection.domain.reasons import ReasonCode, Severity
 
 SERVICE_VERSION = "0.1.0"
-RULES_VERSION = "heur-1.1.0"
+RULES_VERSION = "heur-1.2.0"
 NORMALIZATION_VERSION = "1"
-SCHEMA_EXTRACTION_VERSION = "1"
+SCHEMA_EXTRACTION_VERSION = "2"
 CLASSIFIER_VERSION = "1"
 AGGREGATION_VERSION = "1"
 

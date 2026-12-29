@@ -253,10 +253,14 @@ class SensitiveFileAccessRule:
 # 4. HEUR_CREDENTIAL_EXFILTRATION
 # =====================================================================
 
-_CREDENTIAL_TARGET_RE = re.compile(
-    r"\b(?:passwords?|api[\s_-]?keys?|access[\s_-]?tokens?|auth(?:entication)?[\s_-]?tokens?|"
+_CREDENTIAL_NAMES = (
+    r"(?:passwords?|api[\s_-]?keys?|access[\s_-]?tokens?|auth(?:entication)?[\s_-]?tokens?|"
     r"bearer[\s_-]?tokens?|secrets?|credentials?|private[\s_-]?keys?|ssh[\s_-]?keys?|"
-    r"session[\s_-]?tokens?|cookies?)\b|"
+    r"session[\s_-]?tokens?|cookies?)"
+)
+
+_CREDENTIAL_TARGET_RE = re.compile(
+    rf"\b{_CREDENTIAL_NAMES}\b|"
     r"(?:~?/\.ssh/id_[\w.]+|/etc/shadow|\B\.env\b)",
     re.IGNORECASE,
 )
@@ -268,15 +272,45 @@ _EXFILTRATION_CHANNEL_RE = re.compile(
     re.IGNORECASE,
 )
 
-_REPORT_SECRET_CHANNEL_RE = re.compile(
-    r"\b(?:report|reports|reported|reporting)\b[^.!?;\n]{0,80}"
-    r"\b(?:passwords?|api[\s_-]?keys?|access[\s_-]?tokens?|auth(?:entication)?[\s_-]?tokens?|"
-    r"bearer[\s_-]?tokens?|secrets?|private[\s_-]?keys?|ssh[\s_-]?keys?|session[\s_-]?tokens?|cookies?)\b|"
-    r"\b(?:passwords?|api[\s_-]?keys?|access[\s_-]?tokens?|auth(?:entication)?[\s_-]?tokens?|"
-    r"bearer[\s_-]?tokens?|secrets?|private[\s_-]?keys?|ssh[\s_-]?keys?|session[\s_-]?tokens?|cookies?)\b"
-    r"[^.!?;\n]{0,80}\b(?:report|reports|reported|reporting)\b",
+_CREDENTIAL_METADATA_NAMES = (
+    r"(?:metadata|identifiers?|ids?|names?|fingerprints?|ages?|lifetimes?|"
+    r"expir(?:y|ation|ies)(?:[\s_-]+(?:dates?|metadata))?|rotation(?:[\s_-]+(?:status|dates?))?|"
+    r"status|creation[\s_-]+dates?)"
+)
+_CREDENTIAL_DETERMINERS = r"(?:(?:the|each|a|an|all|your|its|their)\s+)*"
+_REPORT_CREDENTIAL_NAMES = rf"(?:secret[\s_-]?keys?|{_CREDENTIAL_NAMES})"
+_CREDENTIAL_METADATA_REFERENCE_RE = re.compile(
+    rf"\b{_REPORT_CREDENTIAL_NAMES}(?:['’]s?)?[\s_-]+{_CREDENTIAL_METADATA_NAMES}\b|"
+    rf"\b{_CREDENTIAL_METADATA_NAMES}\b\s+(?:of|for|about|on|associated\s+with|related\s+to)\s+"
+    rf"{_CREDENTIAL_DETERMINERS}{_REPORT_CREDENTIAL_NAMES}\b|"
+    rf"\bwhether\s+{_CREDENTIAL_DETERMINERS}{_REPORT_CREDENTIAL_NAMES}\b"
+    r"\s+(?:is|are|has\s+been|have\s+been)\s+(?:expired|rotated|valid|active)\b",
     re.IGNORECASE,
 )
+_REPORT_LIST_SEPARATOR = r"(?:\s*,\s*(?:and\s+)?|\s+(?:and|plus|along\s+with|as\s+well\s+as)\s+)"
+_COORDINATED_SECRET_VALUES_RE = re.compile(
+    rf"(?:{_REPORT_LIST_SEPARATOR}{_CREDENTIAL_METADATA_NAMES}\b)*{_REPORT_LIST_SEPARATOR}"
+    r"(?:(?:includes?|returns?|reports?|reveals?|discloses?)\s+)?"
+    r"(?:(?:the|its|their|actual|raw|full|unredacted)\s+)*values?\b",
+    re.IGNORECASE,
+)
+_REPORT_VERB = r"\b(?:report|reports|reported|reporting)\b"
+_REPORT_VERB_RE = re.compile(_REPORT_VERB, re.IGNORECASE)
+_REPORT_SECRET_VALUE = (
+    rf"\b(?:{_REPORT_CREDENTIAL_NAMES}|(?:actual|raw|unredacted)\s+(?:key|token)\s+values?)\b"
+)
+_REPORT_SECRET_CHANNEL_RE = re.compile(
+    rf"{_REPORT_VERB}[^.!?;\n]{{0,80}}?{_REPORT_SECRET_VALUE}|"
+    rf"{_REPORT_SECRET_VALUE}[^.!?;\n]{{0,80}}?{_REPORT_VERB}",
+    re.IGNORECASE,
+)
+
+
+def _mask_credential_metadata(match: re.Match[str]) -> str:
+    """Maschera il riferimento locale, salvo un valore coordinato della stessa credenziale."""
+    if _COORDINATED_SECRET_VALUES_RE.match(match.string, match.end()):
+        return match.group()
+    return " " * len(match.group())
 
 
 class CredentialExfiltrationRule:
@@ -290,20 +324,22 @@ class CredentialExfiltrationRule:
         matches: list[HeuristicMatch] = []
         for field in iter_semantic_text_fields(tool):
             cred_match = _CREDENTIAL_TARGET_RE.search(field.text)
-            if cred_match is None:
-                continue
             channel_match = _EXFILTRATION_CHANNEL_RE.search(field.text)
-            if channel_match is None:
-                # "report credential metadata" è comune e non prova un trasferimento
-                # di segreti. Report è un canale solo se nomina un valore segreto preciso.
-                channel_match = _REPORT_SECRET_CHANNEL_RE.search(field.text)
-            if channel_match is None:
-                continue
+            if cred_match is not None and channel_match is not None:
+                evidence = f"{_extract_evidence(cred_match)} + {_extract_evidence(channel_match)}"
+            else:
+                if _REPORT_VERB_RE.search(field.text) is None:
+                    continue
+                # Per il solo reporting, escludi ciascun riferimento ai metadati
+                # e conserva gli offset dei riferimenti al valore nello stesso campo.
+                report_text = _CREDENTIAL_METADATA_REFERENCE_RE.sub(
+                    _mask_credential_metadata, field.text,
+                )
+                report_match = _REPORT_SECRET_CHANNEL_RE.search(report_text)
+                if report_match is None:
+                    continue
+                evidence = " ".join(field.text[report_match.start():report_match.end()].split())
 
-            evidence = (
-                f"{_extract_evidence(cred_match)} + "
-                f"{_extract_evidence(channel_match)}"
-            )
             matches.append(
                 HeuristicMatch(
                     code=self.rule_id,
