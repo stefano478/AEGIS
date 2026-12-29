@@ -23,8 +23,11 @@ type Detector interface {
 
 // Errori sentinella che gli adapter e il bridge possono controllare con errors.Is.
 var (
-	ErrDetectorUnavailable     = errors.New("detector unavailable")
-	ErrDetectorInvalidResponse = errors.New("detector invalid response")
+	ErrDetectorUnavailable        = errors.New("detector unavailable")
+	ErrDetectorInvalidResponse    = errors.New("detector invalid response")
+	ErrDetectorRefresh            = errors.New("detector version refresh failed")
+	ErrDetectorVersionUnverified  = errors.New("detector version is not verified")
+	ErrDetectorAuthorizationStale = errors.New("detector verification changed before admission")
 
 	// Flusso B
 	ErrToolBlocked     = errors.New("tool blocked")
@@ -39,10 +42,12 @@ var (
 
 // Reason code del verdetto sintetico (contratto §4.3) e degli eventi di Flusso B.
 const (
-	ReasonDetectorTimeout         = "detector_timeout"
-	ReasonDetectorUnavailable     = "detector_unavailable"
-	ReasonDetectorInvalidResponse = "detector_invalid_response"
-	ReasonDetectorError           = "detector_error"
+	ReasonDetectorTimeout            = "detector_timeout"
+	ReasonDetectorUnavailable        = "detector_unavailable"
+	ReasonDetectorInvalidResponse    = "detector_invalid_response"
+	ReasonDetectorError              = "detector_error"
+	ReasonDetectorVersionUnverified  = "detector_version_unverified"
+	ReasonDetectorAuthorizationStale = "detector_authorization_stale"
 
 	ReasonNotInRegistry   = "not_in_registry"
 	ReasonToolRemoved     = "tool_removed"

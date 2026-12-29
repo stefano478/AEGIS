@@ -96,14 +96,20 @@ type config struct {
 }
 
 type discoveryResult struct {
-	tools []domain.Tool
-	epoch uint64
+	tools        []domain.Tool
+	epoch        uint64
+	verification *detectorVerification
+}
+
+// L'identità della verifica cambia anche dopo un'interruzione di Detection
+// seguita dal ripristino della stessa versione.
+type detectorVerification struct {
+	version detectoradapter.VersionSnapshot
 }
 
 // refreshingBridge applica una finestra di validità (TTL + epoca di revoca)
 // davanti a detector.Refresh e DiscoverTools, coalescendo le richieste concorrenti
-// con singleflight. L'embedding di *mediationBridge promuove AuthorizeCall e
-// RecordCallOutcome.
+// con singleflight. RecordCallOutcome è promosso da *mediationBridge.
 type refreshingBridge struct {
 	*mediationBridge
 	detector       *detectoradapter.Client
@@ -116,11 +122,13 @@ type refreshingBridge struct {
 
 	sf singleflight.Group
 
-	mu        sync.Mutex
-	cached    []domain.Tool
-	cachedAt  time.Time
-	cachedEp  uint64
-	hasCached bool
+	mu             sync.Mutex
+	cached         []domain.Tool
+	cachedAt       time.Time
+	cachedEp       uint64
+	hasCached      bool
+	catalogVersion detectoradapter.VersionSnapshot
+	verification   *detectorVerification
 }
 
 // WARN: Tentativo di risoluzione dell'errore sul test di connectBackendWithRetry
@@ -181,20 +189,26 @@ func (b *refreshingBridge) loadCached(epoch uint64, now time.Time) ([]domain.Too
 	if !b.hasCached || b.cachedEp != epoch || !now.Before(b.cachedAt.Add(b.ttl)) {
 		return nil, false
 	}
-	return cloneTools(b.cached), true
+	return b.cached, true // slice immutabile, clonata al confine pubblico
 }
 
 func (b *refreshingBridge) ListApprovedTools(ctx context.Context, meta mcpadapter.RequestMeta) ([]domain.Tool, error) {
-	if err := ctx.Err(); err != nil {
+	dr, err := b.discover(ctx, meta)
+	if err != nil {
 		return nil, err
+	}
+	if err := b.checkVerification(dr.verification); err != nil {
+		return nil, err
+	}
+	return cloneTools(dr.tools), nil
+}
+
+func (b *refreshingBridge) discover(ctx context.Context, meta mcpadapter.RequestMeta) (discoveryResult, error) {
+	if err := ctx.Err(); err != nil {
+		return discoveryResult{}, err
 	}
 
 	for attempt := 0; attempt <= maxDiscoveryEpochRetries; attempt++ {
-		reqEpoch := b.registry.Epoch()
-		if tools, ok := b.loadCached(reqEpoch, b.currentTime()); ok {
-			return tools, nil
-		}
-
 		// DoChan + WithoutCancel: se il primo chiamante annulla il proprio context
 		// non fa fallire gli altri in attesa, mentre chi annulla esce subito.
 		ch := b.sf.DoChan(discoveryFlightKey, func() (any, error) {
@@ -203,24 +217,71 @@ func (b *refreshingBridge) ListApprovedTools(ctx context.Context, meta mcpadapte
 
 		select {
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return discoveryResult{}, ctx.Err()
 		case res := <-ch:
 			if res.Err != nil {
-				return nil, res.Err
+				return discoveryResult{}, res.Err
 			}
 			dr := res.Val.(discoveryResult)
-			// Se una revoca è avvenuta dopo l'avvio di questo volo, non serviamo
-			// una lista potenzialmente precedente al rug pull.
-			if dr.epoch < reqEpoch {
-				if attempt == maxDiscoveryEpochRetries {
-					return nil, fmt.Errorf("discovery: %w", mediation.ErrCatalogStale)
-				}
+			// Una revoca può avvenire mentre è in corso il volo, anche su cache hit.
+			if dr.epoch != b.registry.Epoch() {
 				continue
 			}
-			return cloneTools(dr.tools), nil
+			return dr, nil
 		}
 	}
-	return nil, fmt.Errorf("discovery: %w", mediation.ErrCatalogStale)
+	return discoveryResult{}, fmt.Errorf("discovery: %w", mediation.ErrCatalogStale)
+}
+
+// AuthorizeCall passa al core la verifica ottenuta dalla discovery di questa
+// richiesta, per ricontrollarla anche dopo il re-fetch anti rug pull.
+func (b *refreshingBridge) AuthorizeCall(ctx context.Context, meta mcpadapter.RequestMeta, name string) (domain.Tool, error) {
+	dr, err := b.discover(ctx, meta)
+	return b.mediationBridge.authorizeCall(ctx, meta, name, func() error {
+		if err != nil {
+			return err
+		}
+		return b.checkVerification(dr.verification)
+	})
+}
+
+func (b *refreshingBridge) checkVerification(verification *detectorVerification) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if verification == nil {
+		return mediation.ErrDetectorVersionUnverified
+	}
+	if b.verification != verification || b.detector.VersionSnapshot() != verification.version {
+		return mediation.ErrDetectorAuthorizationStale
+	}
+	return nil
+}
+
+// resetCatalog invalida la verifica prima di svuotare il Registry. Solo il
+// volo singleflight corrente può pubblicare un nuovo catalogo e una nuova verifica.
+func (b *refreshingBridge) resetCatalog(ctx context.Context, version detectoradapter.VersionSnapshot) error {
+	b.mu.Lock()
+	b.catalogVersion = version
+	b.verification = nil
+	b.cached = nil
+	b.hasCached = false
+	b.mu.Unlock()
+
+	for !b.registry.Replace(nil, b.registry.Epoch()) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (b *refreshingBridge) publishVerification(version detectoradapter.VersionSnapshot) *detectorVerification {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.verification == nil {
+		b.verification = &detectorVerification{version: version}
+	}
+	return b.verification
 }
 
 func (b *refreshingBridge) refreshAndDiscover(ctx context.Context, meta mcpadapter.RequestMeta) (discoveryResult, error) {
@@ -228,29 +289,53 @@ func (b *refreshingBridge) refreshAndDiscover(ctx context.Context, meta mcpadapt
 	err := b.detector.Refresh(rctx)
 	cancel()
 	if err != nil {
+		b.mu.Lock()
+		b.verification = nil
+		b.mu.Unlock()
 		if ctx.Err() != nil {
 			return discoveryResult{}, ctx.Err()
 		}
-		// Log e proseguimento: eventuali miss verso il detector falliranno in UNKNOWN.
-		// Per fail-closed anche con cache calda quando /v1/version è irraggiungibile:
-		// return discoveryResult{}, fmt.Errorf("refresh detector version: %w", err)
 		if b.log != nil {
 			b.log.WarnContext(ctx, "detector version refresh failed before discovery", "err", err)
+		}
+		return discoveryResult{}, fmt.Errorf("%w: %w", mediation.ErrDetectorRefresh, err)
+	}
+	version := b.detector.VersionSnapshot()
+
+	b.mu.Lock()
+	versionChanged := b.catalogVersion != version
+	b.mu.Unlock()
+	if versionChanged {
+		// Svuota le autorizzazioni precedenti prima di rivalutare il catalogo con
+		// la nuova versione. Una discovery fallita resta quindi fail-closed.
+		if err := b.resetCatalog(ctx, version); err != nil {
+			return discoveryResult{}, err
 		}
 	}
 
 	runEpoch := b.registry.Epoch()
+	if tools, ok := b.loadCached(runEpoch, b.currentTime()); ok {
+		return discoveryResult{tools: tools, epoch: runEpoch, verification: b.publishVerification(version)}, nil
+	}
 	tools, err := b.mediationBridge.ListApprovedTools(ctx, meta)
+	// Anche una risposta a /v1/classify può aggiornare la versione osservata.
+	// Non conservare un catalogo valutato attraverso una transizione.
+	if b.detector.VersionSnapshot() != version {
+		if err := b.resetCatalog(ctx, version); err != nil {
+			return discoveryResult{}, err
+		}
+		return discoveryResult{}, fmt.Errorf("%w: version changed during discovery", mediation.ErrDetectorVersionUnverified)
+	}
 	if err != nil {
 		return discoveryResult{}, err
 	}
 
 	stored := cloneTools(tools)
-	res := discoveryResult{tools: stored, epoch: runEpoch}
 	if b.ttl > 0 {
 		now := b.currentTime()
+		epoch := b.registry.Epoch()
 		b.mu.Lock()
-		if b.registry.Epoch() == runEpoch && (!b.hasCached || runEpoch >= b.cachedEp) {
+		if epoch == runEpoch {
 			b.cached = stored
 			b.cachedAt = now
 			b.cachedEp = runEpoch
@@ -258,7 +343,7 @@ func (b *refreshingBridge) refreshAndDiscover(ctx context.Context, meta mcpadapt
 		}
 		b.mu.Unlock()
 	}
-	return res, nil
+	return discoveryResult{tools: stored, epoch: runEpoch, verification: b.publishVerification(version)}, nil
 }
 
 func cloneTools(in []domain.Tool) []domain.Tool {

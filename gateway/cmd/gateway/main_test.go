@@ -22,7 +22,11 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	cacheadapter "github.com/stefano478/AEGIS/gateway/internal/adapter/cache"
+	detectoradapter "github.com/stefano478/AEGIS/gateway/internal/adapter/detector"
 	mcpadapter "github.com/stefano478/AEGIS/gateway/internal/adapter/mcp"
+	"github.com/stefano478/AEGIS/gateway/internal/domain"
+	"github.com/stefano478/AEGIS/gateway/internal/mediation"
 )
 
 // Tutte le variabili AEGIS_* lette da loadConfig/loadBackends: isolateGatewayEnv
@@ -180,12 +184,14 @@ func (w *sseNotifyWriter) Unwrap() http.ResponseWriter {
 }
 
 type fakeBackendOpts struct {
-	stateless      bool
-	failBefore     int // se > 0, i tentativi logici < failBefore rispondono 503
-	alwaysFail     bool
-	hang           bool
-	duplicateTools bool // se true, tools/list risponde con due tool omonimi
-	onAttempt      func(attempt int)
+	stateless       bool
+	failBefore      int // se > 0, i tentativi logici < failBefore rispondono 503
+	alwaysFail      bool
+	hang            bool
+	duplicateTools  bool // se true, tools/list risponde con due tool omonimi
+	onAttempt       func(attempt int)
+	toolCallCounter *atomic.Int32
+	callTool        mcp.ToolHandler
 }
 
 type fakeMCPBackend struct {
@@ -214,6 +220,20 @@ func newFakeMCPBackend(t *testing.T, id string, opts fakeBackendOpts) *fakeMCPBa
 			Tools: &mcp.ToolCapabilities{ListChanged: false},
 		},
 	})
+	if opts.toolCallCounter != nil || opts.callTool != nil {
+		mcpSrv.AddTool(&mcp.Tool{
+			Name: "read_data", Title: "Read data", Description: "Read test data",
+			InputSchema: json.RawMessage(`{"type":"object"}`),
+		}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			if opts.toolCallCounter != nil {
+				opts.toolCallCounter.Add(1)
+			}
+			if opts.callTool != nil {
+				return opts.callTool(ctx, req)
+			}
+			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "backend invoked"}}}, nil
+		})
+	}
 
 	streamOpts := &mcp.StreamableHTTPOptions{
 		Stateless:    opts.stateless,
@@ -849,10 +869,14 @@ func TestConnectBackendWithRetry(t *testing.T) {
 }
 
 type gatewayTestOpts struct {
-	disableStandaloneSSE bool
-	probeInterval        string // "" => default loadConfig; "0" => sonda disabilitata
-	probeTimeout         string
-	probeFailures        string
+	disableStandaloneSSE  bool
+	probeInterval         string // "" => default loadConfig; "0" => sonda disabilitata
+	probeTimeout          string
+	probeFailures         string
+	detectorAvailable     *atomic.Bool
+	detectorClassifyCalls *atomic.Int32
+	policyAllow           bool
+	policyCalls           *atomic.Int32
 }
 
 func startGatewayForTest(t *testing.T, opts gatewayTestOpts, backends ...*fakeMCPBackend) (string, <-chan struct{}, <-chan error) {
@@ -868,19 +892,46 @@ func startGatewayForTest(t *testing.T, opts gatewayTestOpts, backends ...*fakeMC
 	t.Cleanup(func() { slog.SetDefault(prevLogger) })
 
 	detSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/v1/version" {
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = io.WriteString(w, `{"detector_version":"det-test"}`)
+		if opts.detectorAvailable != nil && !opts.detectorAvailable.Load() {
+			http.Error(w, "detector unavailable", http.StatusServiceUnavailable)
 			return
 		}
-		http.NotFound(w, r)
+		switch r.URL.Path {
+		case "/v1/version":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"detector_version":"det-test"}`)
+		case "/v1/classify":
+			if opts.detectorClassifyCalls != nil {
+				opts.detectorClassifyCalls.Add(1)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"schema_version":1,"verdict":{"label":"BENIGN","score":0.1,"reason_codes":[],"detector_version":"det-test"}}`)
+		default:
+			http.NotFound(w, r)
+		}
 	}))
 	t.Cleanup(detSrv.Close)
 
-	// Lo stub policy risponde 404 a ogni richiesta: va bene finché i fake backend
-	// non espongono tool validi (nessuna chiamata a /v1/evaluate). Se un test
-	// aggiungerà tool validi, sostituirlo con uno stub 200 su /v1/evaluate.
-	polSrv := httptest.NewServer(http.NotFoundHandler())
+	policyHandler := http.Handler(http.NotFoundHandler())
+	if opts.policyAllow {
+		tool := domain.Tool{
+			Backend: backends[0].id, Name: "read_data", Title: "Read data",
+			Description: "Read test data", InputSchema: json.RawMessage(`{"type":"object"}`),
+			OutputSchema: json.RawMessage("null"),
+		}
+		fp, err := tool.Fingerprint()
+		if err != nil {
+			t.Fatalf("fingerprint policy test tool: %v", err)
+		}
+		policyHandler = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			if opts.policyCalls != nil {
+				opts.policyCalls.Add(1)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"schema_version":1,"decision":"ALLOW","policy_id":"aegis.tool_access","policy_version":"1","fingerprint":%q,"audit_event_id":"evt-test"}`, fp)
+		})
+	}
+	polSrv := httptest.NewServer(policyHandler)
 	t.Cleanup(polSrv.Close)
 
 	entries := make([]string, len(backends))
@@ -1167,5 +1218,313 @@ func TestRun_InvalidCatalogDoesNotTriggerProbeDisconnect(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("gateway did not exit within 5s after real disconnect of invalid-catalog backend")
+	}
+}
+
+type detectorRefreshTestBackend struct {
+	tools     []domain.Tool
+	listCalls atomic.Int32
+	onList    func(context.Context) error
+}
+
+func (b *detectorRefreshTestBackend) ListTools(ctx context.Context) ([]domain.Tool, error) {
+	b.listCalls.Add(1)
+	if b.onList != nil {
+		if err := b.onList(ctx); err != nil {
+			return nil, err
+		}
+	}
+	return slices.Clone(b.tools), nil
+}
+
+type detectorRefreshTestPolicy struct{ calls atomic.Int32 }
+
+func (p *detectorRefreshTestPolicy) Decide(_ context.Context, tool domain.Tool, _ domain.Verdict) (domain.PolicyOutcome, error) {
+	p.calls.Add(1)
+	fp, err := tool.Fingerprint()
+	return domain.PolicyOutcome{Decision: domain.Allow, Fingerprint: fp, PolicyID: "test", PolicyVersion: "1"}, err
+}
+
+type detectorRefreshTestAudit struct {
+	mu       sync.Mutex
+	events   []mediation.AuditEvent
+	outcomes chan mediation.AuditEvent
+	onRecord func(context.Context, mediation.AuditEvent) error
+}
+
+func (a *detectorRefreshTestAudit) Record(ctx context.Context, event mediation.AuditEvent) error {
+	if a.onRecord != nil {
+		if err := a.onRecord(ctx, event); err != nil {
+			return err
+		}
+	}
+	a.mu.Lock()
+	a.events = append(a.events, event)
+	a.mu.Unlock()
+	if event.EventType == mediation.AuditCallOutcome {
+		a.outcomes <- event
+	}
+	return nil
+}
+
+func (a *detectorRefreshTestAudit) callDecisions() []mediation.AuditEvent {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	var decisions []mediation.AuditEvent
+	for _, event := range a.events {
+		if event.EventType == mediation.AuditCallDenied || event.EventType == mediation.AuditCallAllowed {
+			decisions = append(decisions, event)
+		}
+	}
+	return decisions
+}
+
+type detectorRefreshFixture struct {
+	bridge          *refreshingBridge
+	backend         *detectorRefreshTestBackend
+	policy          *detectorRefreshTestPolicy
+	audit           *detectorRefreshTestAudit
+	available       atomic.Bool
+	refreshStatus   atomic.Int32
+	version         atomic.Value
+	classifyVersion atomic.Value
+	classifyCalls   atomic.Int32
+}
+
+func newDetectorRefreshFixture(t *testing.T) *detectorRefreshFixture {
+	t.Helper()
+	f := &detectorRefreshFixture{
+		backend: &detectorRefreshTestBackend{tools: []domain.Tool{bridgeTool("mcp-test", "read_data")}},
+		policy:  &detectorRefreshTestPolicy{},
+		audit:   &detectorRefreshTestAudit{outcomes: make(chan mediation.AuditEvent, 4)},
+	}
+	f.version.Store("det-1")
+	f.available.Store(true)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !f.available.Load() {
+			http.Error(w, "detector unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		switch r.URL.Path {
+		case "/v1/version":
+			if status := f.refreshStatus.Load(); status != 0 {
+				http.Error(w, "version failed", int(status))
+				return
+			}
+			_, _ = fmt.Fprintf(w, `{"detector_version":%q}`, f.version.Load().(string))
+		case "/v1/classify":
+			f.classifyCalls.Add(1)
+			version := f.version.Load()
+			if override := f.classifyVersion.Load(); override != nil {
+				version = override
+			}
+			_, _ = fmt.Fprintf(w, `{"schema_version":1,"verdict":{"label":"BENIGN","score":0.1,"reason_codes":[],"detector_version":%q}}`, version)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	detector, err := detectoradapter.New(context.Background(), detectoradapter.Config{
+		BaseURL: srv.URL, StartupTimeout: time.Second, InitialBackoff: time.Millisecond,
+	}, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatalf("initialize detector client: %v", err)
+	}
+	registry := mediation.NewRegistry()
+	svc, err := mediation.New(mediation.Deps{
+		Backend: f.backend, Detector: detector, Policy: f.policy,
+		Cache: cacheadapter.New(32, time.Minute), Audit: f.audit,
+		Registry: registry, Log: slog.New(slog.DiscardHandler),
+	}, time.Second, time.Second, 5*time.Second, 2)
+	if err != nil {
+		t.Fatalf("initialize mediation service: %v", err)
+	}
+	f.bridge = &refreshingBridge{
+		mediationBridge: &mediationBridge{svc: svc}, detector: detector,
+		refreshTimeout: time.Second, registry: registry, ttl: time.Minute,
+	}
+	return f
+}
+
+func TestRefreshingBridge_DetectorUnavailableBlocksCachedAllowAndAuthorization(t *testing.T) {
+	f := newDetectorRefreshFixture(t)
+	meta := mcpadapter.RequestMeta{
+		RequestID: "req-outage", ProtocolVersion: "test-protocol",
+		ClientName: "test-client", ClientVersion: "1.2.3",
+		ArgsSHA256: "sha256:test", ArgsBytes: 2,
+	}
+	tools, err := f.bridge.ListApprovedTools(context.Background(), meta)
+	if err != nil || len(tools) != 1 {
+		t.Fatalf("initial discovery: tools=%d err=%v", len(tools), err)
+	}
+	if got := f.classifyCalls.Load(); got != 1 {
+		t.Fatalf("classify calls = %d, want initial ALLOW cached", got)
+	}
+	if got := f.policy.calls.Load(); got != 1 {
+		t.Fatalf("policy calls = %d, want initial ALLOW cached", got)
+	}
+	backendLists := f.backend.listCalls.Load()
+	f.available.Store(false)
+
+	if _, err := f.bridge.ListApprovedTools(context.Background(), meta); err == nil {
+		t.Fatal("cached tool list was returned while detector version was unavailable")
+	}
+	if _, err := f.bridge.AuthorizeCall(context.Background(), meta, "read_data"); !errors.Is(err, mcpadapter.ErrToolBlocked) ||
+		!errors.Is(err, mediation.ErrToolBlocked) || !errors.Is(err, mediation.ErrDetectorUnavailable) {
+		t.Fatalf("authorization error = %v, want both ErrToolBlocked sentinels and ErrDetectorUnavailable", err)
+	}
+	denied := assertOnlyCallDenied(t, f.audit, mediation.ReasonDetectorUnavailable)
+	if denied.RequestID != meta.RequestID || denied.ProtocolVersion != meta.ProtocolVersion ||
+		denied.ClientName != meta.ClientName || denied.ClientVersion != meta.ClientVersion ||
+		denied.ArgsSHA256 != meta.ArgsSHA256 || denied.ArgsBytes != meta.ArgsBytes || denied.Error == "" {
+		t.Fatalf("call_denied lost request metadata or error: %+v", denied)
+	}
+	if got := f.backend.listCalls.Load(); got != backendLists {
+		t.Fatalf("backend received authorization-time list after refresh failure: calls=%d want=%d", got, backendLists)
+	}
+	if got := f.policy.calls.Load(); got != 1 {
+		t.Fatalf("policy was called after detector refresh failed: calls=%d want=1", got)
+	}
+}
+
+func TestRefreshingBridge_RestoresAuthorizationAfterDetectorReturns(t *testing.T) {
+	f := newDetectorRefreshFixture(t)
+	meta := mcpadapter.RequestMeta{}
+	if _, err := f.bridge.ListApprovedTools(context.Background(), meta); err != nil {
+		t.Fatal(err)
+	}
+	f.available.Store(false)
+	if _, err := f.bridge.AuthorizeCall(context.Background(), meta, "read_data"); err == nil {
+		t.Fatal("authorization succeeded while detector was unavailable")
+	}
+	f.available.Store(true)
+
+	tool, err := f.bridge.AuthorizeCall(context.Background(), meta, "read_data")
+	if err != nil || tool.Name != "read_data" {
+		t.Fatalf("authorization after detector recovery: tool=%q err=%v", tool.Name, err)
+	}
+}
+
+func TestRefreshingBridge_DetectorVersionChangeReclassifiesBeforeAuthorization(t *testing.T) {
+	f := newDetectorRefreshFixture(t)
+	meta := mcpadapter.RequestMeta{}
+	if _, err := f.bridge.ListApprovedTools(context.Background(), meta); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.classifyCalls.Load(); got != 1 {
+		t.Fatalf("initial classify calls = %d, want 1", got)
+	}
+	f.version.Store("det-2")
+
+	tool, err := f.bridge.AuthorizeCall(context.Background(), meta, "read_data")
+	if err != nil || tool.Name != "read_data" {
+		t.Fatalf("authorization after version change: tool=%q err=%v", tool.Name, err)
+	}
+	if got := f.classifyCalls.Load(); got != 2 {
+		t.Fatalf("classify calls after detector version change = %d, want 2 (old cached verdict must miss)", got)
+	}
+	if got := f.policy.calls.Load(); got != 2 {
+		t.Fatalf("policy calls after detector version change = %d, want 2", got)
+	}
+}
+
+func TestRunWithListener_DetectorUnavailableAtStartupDoesNotConnectBackends(t *testing.T) {
+	isolateGatewayEnv(t)
+	backend := newFakeMCPBackend(t, "mcp-startup", fakeBackendOpts{stateless: true})
+	detectorSrv := httptest.NewServer(http.NotFoundHandler())
+	detectorURL := detectorSrv.URL
+	detectorSrv.Close()
+	policySrv := httptest.NewServer(http.NotFoundHandler())
+	t.Cleanup(policySrv.Close)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	t.Setenv("AEGIS_BACKENDS", backend.id+"="+backend.srv.URL)
+	t.Setenv("AEGIS_DETECTOR_URL", detectorURL)
+	t.Setenv("AEGIS_DETECTOR_STARTUP_TIMEOUT", "30ms")
+	t.Setenv("AEGIS_POLICY_URL", policySrv.URL)
+	t.Setenv("AEGIS_AUDIT_PATH", filepath.Join(t.TempDir(), "audit.jsonl"))
+
+	err = runWithListener(ln)
+	if err == nil || !strings.Contains(err.Error(), "init detector adapter") {
+		t.Fatalf("runWithListener error = %v, want detector startup failure", err)
+	}
+	if got := backend.attempts(); got != 0 {
+		t.Fatalf("backend connections started before detector version was verified: attempts=%d", got)
+	}
+}
+
+func TestMCPToolsCall_DetectorOutageDoesNotForwardToBackend(t *testing.T) {
+	var (
+		detectorAvailable atomic.Bool
+		classifyCalls     atomic.Int32
+		policyCalls       atomic.Int32
+		backendCalls      atomic.Int32
+	)
+	detectorAvailable.Store(true)
+	backend := newFakeMCPBackend(t, "mcp-call-test", fakeBackendOpts{
+		stateless:       true,
+		toolCallCounter: &backendCalls,
+	})
+	addr, runDone, runErrCh := startGatewayForTest(t, gatewayTestOpts{
+		disableStandaloneSSE:  true,
+		probeInterval:         "20ms",
+		probeTimeout:          "100ms",
+		probeFailures:         "1",
+		detectorAvailable:     &detectorAvailable,
+		detectorClassifyCalls: &classifyCalls,
+		policyAllow:           true,
+		policyCalls:           &policyCalls,
+	}, backend)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "0.1.0"}, nil)
+	session, err := client.Connect(ctx, &mcp.StreamableClientTransport{
+		Endpoint: "http://" + addr + "/mcp", DisableStandaloneSSE: true,
+	}, nil)
+	if err != nil {
+		t.Fatalf("connect MCP client: %v", err)
+	}
+	defer session.Close()
+
+	listed, err := session.ListTools(ctx, &mcp.ListToolsParams{})
+	if err != nil {
+		t.Fatalf("initial tools/list: %v", err)
+	}
+	if len(listed.Tools) != 1 || listed.Tools[0].Name != "read_data" {
+		t.Fatalf("initial tools/list = %+v, want read_data", listed.Tools)
+	}
+	if classifyCalls.Load() != 1 || policyCalls.Load() != 1 {
+		t.Fatalf("initial discovery did not classify and ALLOW the tool: classify=%d policy=%d", classifyCalls.Load(), policyCalls.Load())
+	}
+	if got := backendCalls.Load(); got != 0 {
+		t.Fatalf("backend call count before tools/call = %d, want 0", got)
+	}
+
+	detectorAvailable.Store(false)
+	result, callErr := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "read_data", Arguments: map[string]any{},
+	})
+	if callErr == nil || !strings.Contains(callErr.Error(), "bloccato dal gateway") {
+		t.Fatalf("tools/call = (%+v, %v), want blocked RPC error", result, callErr)
+	}
+	if result != nil {
+		t.Fatalf("tools/call returned a result despite authorization failure: %+v", result)
+	}
+	if got := backendCalls.Load(); got != 0 {
+		t.Fatalf("backend received %d tools/call invocations during detector outage, want 0", got)
+	}
+	if classifyCalls.Load() != 1 || policyCalls.Load() != 1 {
+		t.Fatalf("detector/policy were called after failed version refresh: classify=%d policy=%d", classifyCalls.Load(), policyCalls.Load())
+	}
+	select {
+	case <-runDone:
+		t.Fatalf("gateway exited during rejected tools/call: %v", <-runErrCh)
+	default:
 	}
 }

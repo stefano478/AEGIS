@@ -25,7 +25,11 @@ func (b *mediationBridge) ListApprovedTools(ctx context.Context, _ mcpadapter.Re
 }
 
 func (b *mediationBridge) AuthorizeCall(ctx context.Context, meta mcpadapter.RequestMeta, name string) (domain.Tool, error) {
-	tool, err := b.svc.AuthorizeCall(ctx, toMediationMeta(meta), name)
+	return b.authorizeCall(ctx, meta, name, nil)
+}
+
+func (b *mediationBridge) authorizeCall(ctx context.Context, meta mcpadapter.RequestMeta, name string, check func() error) (domain.Tool, error) {
+	tool, err := b.svc.AuthorizeCallWithDetectorCheck(ctx, toMediationMeta(meta), name, check)
 	if err != nil {
 		// Traduce il sentinel error del core in quello atteso da mcpadapter.Server.
 		if errors.Is(err, mediation.ErrToolBlocked) {
