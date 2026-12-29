@@ -45,7 +45,7 @@ docker run --rm -p 8000:8000 -v aegis_hf_cache:/cache/huggingface aegis-detectio
 # Test unitari, di integrazione e contract test (offline, con mock)
 uv run --extra dev pytest -v
 
-# Smoke test end-to-end con modello ONNX reale in cache locale
+# Smoke test HTTP e verifica parallela con modello ONNX reale in cache locale
 AEGIS_RUN_REAL_MODEL_SMOKE=1 uv run --extra dev pytest -v tests/smoke/test_real_model_smoke.py
 
 # Valutazione pipeline ibrida su MCPTox validation
@@ -64,6 +64,9 @@ per mantenere il dimensionamento automatico ONNX Runtime. La modalità
 `ORT_SEQUENTIAL` resta quella predefinita. Il parametro inter-op si applica al
 parallelismo fra nodi quando ONNX è in modalità parallela. Le richieste
 condividono un'unica sessione per processo.
+
+Il test ONNX opzionale usa `AEGIS_HF_CACHE_DIR` per la cache locale e confronta
+quattro input sequenziali e concorrenti. Una quinta richiesta verifica la coda.
 
 L'entrypoint Uvicorn del servizio emette a INFO gli eventi JSON della
 classificazione. `slot_wait_ms` misura la coda fino all'inizio del worker,
