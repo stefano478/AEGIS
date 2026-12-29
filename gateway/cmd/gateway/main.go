@@ -116,11 +116,15 @@ type refreshingBridge struct {
 
 	sf singleflight.Group
 
-	mu        sync.Mutex
-	cached    []domain.Tool
-	cachedAt  time.Time
-	cachedEp  uint64
-	hasCached bool
+	versionMu               sync.RWMutex
+	mu                      sync.Mutex
+	cached                  []domain.Tool
+	cachedAt                time.Time
+	cachedEp                uint64
+	cachedVersion           string
+	hasCached               bool
+	verifiedDetectorVersion string
+	versionVerified         bool
 }
 
 // WARN: Tentativo di risoluzione dell'errore sul test di connectBackendWithRetry
@@ -172,13 +176,13 @@ func (b *refreshingBridge) currentTime() time.Time {
 	return time.Now()
 }
 
-func (b *refreshingBridge) loadCached(epoch uint64, now time.Time) ([]domain.Tool, bool) {
+func (b *refreshingBridge) loadCached(epoch uint64, detectorVersion string, now time.Time) ([]domain.Tool, bool) {
 	if b.ttl <= 0 {
 		return nil, false
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if !b.hasCached || b.cachedEp != epoch || !now.Before(b.cachedAt.Add(b.ttl)) {
+	if !b.hasCached || b.cachedEp != epoch || b.cachedVersion != detectorVersion || !now.Before(b.cachedAt.Add(b.ttl)) {
 		return nil, false
 	}
 	return cloneTools(b.cached), true
@@ -191,9 +195,6 @@ func (b *refreshingBridge) ListApprovedTools(ctx context.Context, meta mcpadapte
 
 	for attempt := 0; attempt <= maxDiscoveryEpochRetries; attempt++ {
 		reqEpoch := b.registry.Epoch()
-		if tools, ok := b.loadCached(reqEpoch, b.currentTime()); ok {
-			return tools, nil
-		}
 
 		// DoChan + WithoutCancel: se il primo chiamante annulla il proprio context
 		// non fa fallire gli altri in attesa, mentre chi annulla esce subito.
@@ -223,23 +224,91 @@ func (b *refreshingBridge) ListApprovedTools(ctx context.Context, meta mcpadapte
 	return nil, fmt.Errorf("discovery: %w", mediation.ErrCatalogStale)
 }
 
+// AuthorizeCall verifica la versione del detector prima di delegare al core.
+// Una chiamata MCP non può così usare il Registry quando /v1/version non è
+// verificabile; un cambio versione forza prima la discovery del catalogo.
+func (b *refreshingBridge) AuthorizeCall(ctx context.Context, meta mcpadapter.RequestMeta, name string) (domain.Tool, error) {
+	if _, err := b.ListApprovedTools(ctx, meta); err != nil {
+		return domain.Tool{}, fmt.Errorf("refresh detector before authorization: %w", err)
+	}
+	b.versionMu.RLock()
+	b.mu.Lock()
+	verified := b.versionVerified && b.verifiedDetectorVersion != "" && b.detector.Version() == b.verifiedDetectorVersion
+	b.mu.Unlock()
+	if !verified {
+		b.versionMu.RUnlock()
+		return domain.Tool{}, errors.New("detector version is not currently verified")
+	}
+	tool, err := b.mediationBridge.AuthorizeCall(ctx, meta, name)
+	if err != nil {
+		b.versionMu.RUnlock()
+		return domain.Tool{}, err
+	}
+	// La sessione MCP chiama RecordCallOutcome dopo il forwarding (anche sugli
+	// errori backend), che rilascia questo lock. I refresh non cambiano versione
+	// osservata mentre una chiamata già autorizzata attraversa il backend.
+	return tool, nil
+}
+
+func (b *refreshingBridge) RecordCallOutcome(ctx context.Context, meta mcpadapter.RequestMeta, tool domain.Tool, reason string, dur time.Duration, err error) {
+	defer b.versionMu.RUnlock()
+	b.mediationBridge.RecordCallOutcome(ctx, meta, tool, reason, dur, err)
+}
+
 func (b *refreshingBridge) refreshAndDiscover(ctx context.Context, meta mcpadapter.RequestMeta) (discoveryResult, error) {
+	b.versionMu.Lock()
+	defer b.versionMu.Unlock()
+
 	rctx, cancel := context.WithTimeout(ctx, b.refreshTimeout)
 	err := b.detector.Refresh(rctx)
 	cancel()
 	if err != nil {
+		b.mu.Lock()
+		b.versionVerified = false
+		b.mu.Unlock()
 		if ctx.Err() != nil {
 			return discoveryResult{}, ctx.Err()
 		}
-		// Log e proseguimento: eventuali miss verso il detector falliranno in UNKNOWN.
-		// Per fail-closed anche con cache calda quando /v1/version è irraggiungibile:
-		// return discoveryResult{}, fmt.Errorf("refresh detector version: %w", err)
 		if b.log != nil {
 			b.log.WarnContext(ctx, "detector version refresh failed before discovery", "err", err)
+		}
+		return discoveryResult{}, fmt.Errorf("refresh detector version: %w", err)
+	}
+	detectorVersion := b.detector.Version()
+	if detectorVersion == "" {
+		b.mu.Lock()
+		b.versionVerified = false
+		b.mu.Unlock()
+		return discoveryResult{}, errors.New("refresh detector version: verified version is empty")
+	}
+
+	b.mu.Lock()
+	versionChanged := b.verifiedDetectorVersion != "" && b.verifiedDetectorVersion != detectorVersion
+	b.verifiedDetectorVersion = detectorVersion
+	b.versionVerified = true
+	if versionChanged {
+		b.cached = nil
+		b.hasCached = false
+		b.cachedVersion = ""
+	}
+	b.mu.Unlock()
+	if versionChanged {
+		// Svuota le autorizzazioni precedenti prima di rivalutare il catalogo con
+		// la nuova versione. Una discovery fallita resta quindi fail-closed.
+		empty := map[string]mediation.RegistryEntry{}
+		for !b.registry.Replace(empty, b.registry.Epoch()) {
+			if err := ctx.Err(); err != nil {
+				return discoveryResult{}, err
+			}
 		}
 	}
 
 	runEpoch := b.registry.Epoch()
+	if !versionChanged {
+		if tools, ok := b.loadCached(runEpoch, detectorVersion, b.currentTime()); ok {
+			return discoveryResult{tools: tools, epoch: runEpoch}, nil
+		}
+	}
 	tools, err := b.mediationBridge.ListApprovedTools(ctx, meta)
 	if err != nil {
 		return discoveryResult{}, err
@@ -254,6 +323,7 @@ func (b *refreshingBridge) refreshAndDiscover(ctx context.Context, meta mcpadapt
 			b.cached = stored
 			b.cachedAt = now
 			b.cachedEp = runEpoch
+			b.cachedVersion = detectorVersion
 			b.hasCached = true
 		}
 		b.mu.Unlock()
@@ -444,12 +514,14 @@ func runWithListener(ln net.Listener) error {
 
 	// 6) Server MCP proxy + endpoint HTTP (/health e /mcp).
 	bridge := &refreshingBridge{
-		mediationBridge: &mediationBridge{svc: svc},
-		detector:        detectorClient,
-		refreshTimeout:  cfg.DetectTimeout,
-		registry:        registry,
-		ttl:             cfg.DiscoveryTTL,
-		log:             logger,
+		mediationBridge:         &mediationBridge{svc: svc},
+		detector:                detectorClient,
+		refreshTimeout:          cfg.DetectTimeout,
+		registry:                registry,
+		ttl:                     cfg.DiscoveryTTL,
+		log:                     logger,
+		verifiedDetectorVersion: detectorClient.Version(),
+		versionVerified:         true,
 	}
 
 	srvCfg := mcpadapter.DefaultServerConfig()

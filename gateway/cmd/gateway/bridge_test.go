@@ -195,8 +195,8 @@ func TestRefreshingBridge_SingleflightCoalesces50Requests(t *testing.T) {
 	if got := backend.calls.Load(); got != 1 {
 		t.Fatalf("ListTools calls after cached read = %d, want 1", got)
 	}
-	if got := versionCalls.Load(); got != 1 {
-		t.Fatalf("detector Refresh calls after cached read = %d, want 1", got)
+	if got := versionCalls.Load(); got != 2 {
+		t.Fatalf("detector Refresh calls after cached read = %d, want 2 (one per request)", got)
 	}
 }
 
@@ -222,12 +222,12 @@ func TestRefreshingBridge_RevocationInvalidatesImmediately(t *testing.T) {
 		t.Fatalf("initial calls: list=%d refresh=%d, want 1/1", backend.calls.Load(), versionCalls.Load())
 	}
 
-	// Stesso istante: deve servire dalla cache.
+	// Stesso istante: verifica la versione ma riusa il catalogo dalla cache.
 	if _, err := bridge.ListApprovedTools(context.Background(), mcpadapter.RequestMeta{}); err != nil {
 		t.Fatalf("second discovery failed: %v", err)
 	}
-	if backend.calls.Load() != 1 || versionCalls.Load() != 1 {
-		t.Fatalf("expected cache hit: list=%d refresh=%d, want 1/1", backend.calls.Load(), versionCalls.Load())
+	if backend.calls.Load() != 1 || versionCalls.Load() != 2 {
+		t.Fatalf("expected catalog cache hit after version check: list=%d refresh=%d, want 1/2", backend.calls.Load(), versionCalls.Load())
 	}
 
 	// Revoca per rug pull senza avanzare l'orologio: deve invalidare subito.
@@ -247,16 +247,16 @@ func TestRefreshingBridge_RevocationInvalidatesImmediately(t *testing.T) {
 	if len(got) != 1 || got[0].Name != "tool_b" {
 		t.Fatalf("post-revoke tools = %+v, want [tool_b]", got)
 	}
-	if backend.calls.Load() != 2 || versionCalls.Load() != 2 {
-		t.Fatalf("expected immediate refresh after revoke: list=%d refresh=%d, want 2/2", backend.calls.Load(), versionCalls.Load())
+	if backend.calls.Load() != 2 || versionCalls.Load() != 3 {
+		t.Fatalf("expected immediate rediscovery after revoke: list=%d refresh=%d, want 2/3", backend.calls.Load(), versionCalls.Load())
 	}
 
 	// La nuova lista torna subito in cache.
 	if _, err := bridge.ListApprovedTools(context.Background(), mcpadapter.RequestMeta{}); err != nil {
 		t.Fatalf("post-revoke cached discovery failed: %v", err)
 	}
-	if backend.calls.Load() != 2 || versionCalls.Load() != 2 {
-		t.Fatalf("expected cache hit after refresh: list=%d refresh=%d, want 2/2", backend.calls.Load(), versionCalls.Load())
+	if backend.calls.Load() != 2 || versionCalls.Load() != 4 {
+		t.Fatalf("expected catalog cache hit after version check: list=%d refresh=%d, want 2/4", backend.calls.Load(), versionCalls.Load())
 	}
 }
 
@@ -278,16 +278,16 @@ func TestRefreshingBridge_TTLExpirationRefreshes(t *testing.T) {
 	if _, err := bridge.ListApprovedTools(context.Background(), mcpadapter.RequestMeta{}); err != nil {
 		t.Fatal(err)
 	}
-	if backend.calls.Load() != 1 || versionCalls.Load() != 1 {
-		t.Fatalf("expected cache hit before TTL boundary: list=%d refresh=%d", backend.calls.Load(), versionCalls.Load())
+	if backend.calls.Load() != 1 || versionCalls.Load() != 2 {
+		t.Fatalf("expected catalog cache hit before TTL boundary: list=%d refresh=%d, want 1/2", backend.calls.Load(), versionCalls.Load())
 	}
 
 	now = base.Add(5 * time.Second)
 	if _, err := bridge.ListApprovedTools(context.Background(), mcpadapter.RequestMeta{}); err != nil {
 		t.Fatal(err)
 	}
-	if backend.calls.Load() != 2 || versionCalls.Load() != 2 {
-		t.Fatalf("expected refresh at TTL boundary: list=%d refresh=%d", backend.calls.Load(), versionCalls.Load())
+	if backend.calls.Load() != 2 || versionCalls.Load() != 3 {
+		t.Fatalf("expected catalog rediscovery at TTL boundary: list=%d refresh=%d, want 2/3", backend.calls.Load(), versionCalls.Load())
 	}
 }
 
