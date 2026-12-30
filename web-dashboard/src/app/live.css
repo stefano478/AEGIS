@@ -1,0 +1,25 @@
+.header-modes { display: flex; align-items: center; gap: 7px; flex-shrink: 0; }
+.header-modes .segmented button { min-height: 23px; padding: 3px 6px; display: inline-flex; align-items: center; gap: 4px; }
+.header-modes .segmented button[aria-pressed="true"]:last-child { color: var(--allow); border-color: #31574e; background: #19332f; }
+.live-note { display: grid; gap: 6px; min-width: 0; color: var(--muted-foreground); font-size: 11px; }
+.live-note:empty { display: none; }
+.live-data-label { color: var(--primary); }
+.live-columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.live-columns > div { min-width: 0; }
+.live-caption { color: var(--muted-foreground); font-size: 11px; overflow-wrap: anywhere; }
+.live-prefix { color: var(--allow); font-weight: 650; }
+.live-response-badge { border-color: var(--border); font-family: var(--ui-mono); background: #182735; color: var(--foreground); }
+.live-response-badge[data-outcome="success"] { color: var(--allow); }
+.live-response-badge[data-outcome="refused"], .live-response-badge[data-outcome="tool-error"] { color: var(--deny); }
+.live-response-badge[data-outcome="timeout"], .live-response-badge[data-outcome="cancelled"] { color: var(--quarantine); }
+.live-row-result { display: grid; gap: 3px; }
+.live-facts-inline > div { grid-template-columns: minmax(100px, .75fr) minmax(0, 1fr); align-items: center; }
+.live-call-history button { overflow-wrap: anywhere; }
+.live-stats dt { padding-right: 0; }
+.live-stats .metric-value { font-size: clamp(24px, 2.8vw, 32px); }
+.live-tool-name { font-family: var(--ui-mono); }
+@media (max-width: 550px) {
+  .header-modes .demo-indicator { display: none; }
+  .live-columns { grid-template-columns: minmax(0, 1fr); }
+}
+.work-dialog { max-height: calc(100dvh - 26px); overflow: auto; }

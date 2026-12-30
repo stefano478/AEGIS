@@ -1,0 +1,24 @@
+services:
+  gateway:
+    image: aegis-gateway:results-test-83078e4
+    ports: !override ["127.0.0.1:19080:8080"]
+  detection:
+    image: aegis-detection:results-test-83078e4
+    depends_on: !reset {}
+    environment:
+      AEGIS_ONNX_INTRA_OP_NUM_THREADS: "2"
+      AEGIS_ONNX_INTER_OP_NUM_THREADS: "1"
+    volumes:
+      - hf_cache:/cache/huggingface:ro
+  model-cache-init:
+    profiles: ["unused-model-download"]
+  evaluator:
+    image: aegis-evaluator:results-test-83078e4
+  mcp-honest:
+    image: aegis-mcp-server:results-test-83078e4
+  mcp-poisoned:
+    image: aegis-mcp-server:results-test-83078e4
+volumes:
+  hf_cache:
+    external: true
+    name: aegis-results-test_hf_cache
